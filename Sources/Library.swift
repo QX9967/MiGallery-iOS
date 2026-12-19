@@ -28,6 +28,7 @@ struct CategoryCard: Identifiable {
 
 struct Snapshot {
     var categories: [CategoryCard] = []
+    var memories: [Photo] = []
     let revision = UUID()
     var photos: [Photo] = []
     var byID: [String: Photo] = [:]
@@ -216,6 +217,8 @@ extension Snapshot {
             return CategoryCard(id: category, cover: items.first, count: items.count)
         }
         categories = cards
+        let today = PhotoDay(Date(), calendar: Calendar(identifier: .gregorian))
+        memories = photos.filter { $0.day?.isAnniversary(of: today) == true }
     }
 
     func photos(in category: Scope) -> [Photo] {

@@ -17,8 +17,6 @@ struct AlbumHome: View {
 
     var body: some View {
         let snapshot = library.snapshot
-        let today = PhotoDay(Date(), calendar: Calendar(identifier: .gregorian))
-        let memories = snapshot.photos.filter { $0.day?.isAnniversary(of: today) == true }
         VStack(spacing: 0) {
             HStack {
                 Spacer()
@@ -27,9 +25,9 @@ struct AlbumHome: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if !snapshot.photos.isEmpty {
-                        banner(memories: memories)
+                        banner(memories: snapshot.memories)
                     }
-                    heading("常用", expanded: expanded) { expanded.toggle() }
+                    commonHeading
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 12), count: 2), spacing: 12) {
                         ForEach(categories.prefix(expanded ? categories.count : 4)) { card in
                             Button { openScope(card.id) } label: {
@@ -37,7 +35,19 @@ struct AlbumHome: View {
                             }
                         }
                     }
-                    heading("相册") { openPage(.allAlbums) }.padding(.top, 9)
+                    Button { openPage(.allAlbums) } label: {
+                        HStack {
+                            Text("相册").font(.system(size: 19, weight: .medium))
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.subheadline.bold())
+                                .foregroundStyle(.secondary).frame(width: 44)
+                        }
+                        .padding(.leading, 7).frame(maxWidth: .infinity, minHeight: 52)
+                        .padding(.top, 14).padding(.horizontal, 20).contentShape(Rectangle())
+                    }
+                    .padding(.horizontal, -20)
+                    .accessibilityLabel("查看全部分类和相册")
+                    .zIndex(1)
                     if snapshot.visibleAlbums.isEmpty {
                         Text(library.status == .limited ? "仅展示可访问的相册" : "选择照片后可通过“添加到”新建相册")
                             .font(.subheadline).foregroundStyle(.secondary)
@@ -50,13 +60,13 @@ struct AlbumHome: View {
                                         if let first = ids.first, let photo = snapshot.byID[first] {
                                             Color.clear.aspectRatio(1, contentMode: .fit)
                                                 .overlay { Picture(photo: photo).id(photo.id) }
-                                                .clipShape(RoundedRectangle(cornerRadius: 18))
+                                                .clipShape(RoundedRectangle(cornerRadius: 18)).allowsHitTesting(false)
                                         }
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(album.localizedTitle ?? "未命名相册").font(.subheadline).lineLimit(1)
                                             Text("\(ids.count)").font(.caption).foregroundStyle(.secondary)
                                         }.padding(.leading, 6).frame(maxWidth: .infinity, alignment: .leading)
-                                    }
+                                    }.contentShape(Rectangle())
                                 }
                             }
                         }
@@ -92,18 +102,17 @@ struct AlbumHome: View {
         }
     }
 
-    private func heading(_ title: String, expanded: Bool? = nil, toggle: @escaping () -> Void) -> some View {
+    private var commonHeading: some View {
         HStack {
-            Text(title).font(.system(size: 19, weight: .medium)).accessibilityAddTraits(.isHeader)
+            Text("常用").font(.system(size: 19, weight: .medium)).accessibilityAddTraits(.isHeader)
             Spacer()
             Button {
-                if expanded == nil { toggle() }
-                else { withAnimation(reduced ? nil : .easeInOut(duration: 0.2), toggle) }
+                withAnimation(reduced ? nil : .easeInOut(duration: 0.2)) { expanded.toggle() }
             } label: {
                 Image(systemName: "chevron.right").font(.subheadline.bold()).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(expanded == true ? 90 : 0))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
-            }.accessibilityLabel(expanded == nil ? "查看全部分类和相册" : expanded == true ? "收起常用" : "展开常用")
+            }.accessibilityLabel(expanded ? "收起常用" : "展开常用")
         }.padding(.leading, 7).frame(minHeight: 48).padding(.top, 12)
     }
 
@@ -123,7 +132,7 @@ struct AlbumHome: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(6).background(card, in: RoundedRectangle(cornerRadius: 16))
+        .padding(6).background(card, in: RoundedRectangle(cornerRadius: 16)).contentShape(Rectangle())
     }
 }
 

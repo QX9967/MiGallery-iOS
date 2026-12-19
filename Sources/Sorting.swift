@@ -215,6 +215,16 @@ enum ToneStyle: String, CaseIterable, Codable {
 }
 
 enum GallerySwipe {
+    static func startsHorizontal(_ translation: CGPoint) -> Bool {
+        abs(translation.x) > abs(translation.y) * 1.25
+    }
+
+    static func destination(albums: Bool, x: CGFloat, predictedX: CGFloat, cancelled: Bool) -> Bool {
+        guard !cancelled else { return albums }
+        let step = direction(CGSize(width: x, height: 0), predicted: CGSize(width: predictedX, height: 0))
+        return step == 0 ? albums : step > 0
+    }
+
     static func direction(_ translation: CGSize, predicted: CGSize) -> Int {
         let dx = translation.width
         guard abs(dx) > 30, abs(dx) > abs(translation.height) * 1.5,

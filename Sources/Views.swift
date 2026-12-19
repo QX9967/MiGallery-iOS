@@ -9,6 +9,23 @@ import AppKit
 typealias PhotoImage = NSImage
 #endif
 
+#if os(iOS)
+// Reuse the thumbnail already visible on screen for the first frame of a
+// zoom transition. Full-resolution and HDR requests still come from PhotoKit.
+@MainActor
+enum ThumbnailCache {
+    static let images: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 32 * 1024 * 1024
+        cache.countLimit = 96
+        return cache
+    }()
+    static func key(_ photo: Photo) -> NSString {
+        "\(photo.id)-\(photo.asset.modificationDate?.timeIntervalSince1970 ?? 0)" as NSString
+    }
+}
+#endif
+
 struct Picture: View {
     let photo: Photo
     var large = false
@@ -33,7 +50,7 @@ struct Picture: View {
                     } else { Image(systemName: "icloud.slash") }
                 } else if large { ProgressView() }
             }
-            .frame(width: g.size.width, height: g.size.height).clipped()
+            .frame(width: g.size.width, height: g.size.height).clipped().contentShape(Rectangle())
         }
         .onAppear(perform: load)
         .onChange(of: photo.asset.modificationDate) { _, _ in
@@ -52,6 +69,13 @@ struct Picture: View {
         failed = false
         let key = UUID()
         token = key
+        #if os(iOS)
+        let cacheKey = ThumbnailCache.key(photo)
+        if let thumbnail = ThumbnailCache.images.object(forKey: cacheKey) {
+            image = thumbnail
+            if !large { return }
+        }
+        #endif
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.resizeMode = .fast
@@ -70,7 +94,14 @@ struct Picture: View {
             let final = (info?[PHImageResultIsDegradedKey] as? Bool) != true
             DispatchQueue.main.async {
                 guard key == token else { return }
-                if let value { image = value }
+                if let value {
+                    #if os(iOS)
+                    if !large && final, let cg = value.cgImage {
+                        ThumbnailCache.images.setObject(value, forKey: cacheKey, cost: cg.bytesPerRow * cg.height)
+                    }
+                    #endif
+                    if image == nil || final { image = value }
+                }
                 if final { failed = image == nil }
             }
         }

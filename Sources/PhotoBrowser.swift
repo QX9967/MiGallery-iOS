@@ -19,7 +19,7 @@ struct PhotoBrowser: View {
     @State private var landing: PreviewLanding?
     @State private var closing = false
     @State private var adding: AssetBatch?
-    @State private var rotated = false
+    @State private var expanded = false
     @State private var playing = false
     @State private var details = false
     @State private var editing: Photo?
@@ -42,7 +42,7 @@ struct PhotoBrowser: View {
 
     private var id: String { ids[index] }
     private var current: Photo? { library.snapshot.byID[id] }
-    private var fade: Double { closing ? 1 : min(1, max(0, offset.height / 220)) }
+    private var fade: Double { !expanded || closing ? 1 : min(1, max(0, offset.height / 220)) }
     private var spring: Animation? { reduced ? nil : .snappy(duration: 0.23) }
 
     var body: some View {
@@ -60,6 +60,12 @@ struct PhotoBrowser: View {
         .environment(\.colorScheme, selecting && current?.video == true ? .dark : scheme)
         .edgeBack(enabled: !library.saving && !details && editing == nil && adding == nil) { close() }
         .disabled(library.saving || closing)
+        .onAppear {
+            guard !expanded else { return }
+            withAnimation(reduced ? .easeOut(duration: 0.14) : .timingCurve(0.19, 0.82, 0.26, 1, duration: 0.28)) {
+                expanded = true
+            }
+        }
         .sheet(isPresented: $details) { if let current { PhotoDetails(photo: current) } }
         .sheet(item: $adding) { batch in AlbumPicker(batch: batch) }
         .alert("操作未完成", isPresented: Binding(get: { adding == nil && library.message != nil },
@@ -105,9 +111,13 @@ struct PhotoBrowser: View {
                         Image(systemName: playing ? "stop" : "play").frame(width: 44, height: 44)
                     }.accessibilityLabel(playing ? "停止实况" : "播放实况")
                 }
-                Button { withAnimation(spring) { rotated.toggle() } } label: {
+                #if os(iOS)
+                Button {
+                    GalleryOrientation.toggle { library.message = "当前窗口无法切换屏幕方向。" }
+                } label: {
                     Image(systemName: "rotate.left").frame(width: 44, height: 44)
-                }.accessibilityLabel("旋转预览").disabled(current?.video == true)
+                }.accessibilityLabel("切换横竖屏")
+                #endif
             }
         }.font(.system(size: 20)).buttonStyle(.plain).padding(.horizontal, 10).frame(height: 52)
     }
@@ -127,18 +137,18 @@ struct PhotoBrowser: View {
                                 .offset(x: CGFloat(direction) * size.width + offset.width)
                         }
                     }
+                    let destination = expanded ? landing : thumbnailTransform(in: g.frame(in: .global))
                     media(current)
                         .id(id)
-                        .frame(width: rotated ? size.height : size.width, height: rotated ? size.width : size.height)
-                        .rotationEffect(.degrees(rotated && landing == nil ? -90 : 0))
+                        .frame(width: size.width, height: size.height)
                         .position(x: size.width / 2, y: size.height / 2)
-                        .scaleEffect(landing?.scale ?? (reduced ? 1 : 1 - fade * 0.16))
+                        .scaleEffect(destination?.scale ?? (reduced ? 1 : 1 - fade * 0.16))
                         .mask {
-                            Rectangle().frame(width: landing?.thumbnail.width ?? size.width,
-                                              height: landing?.thumbnail.height ?? size.height)
+                            Rectangle().frame(width: destination?.thumbnail.width ?? size.width,
+                                              height: destination?.thumbnail.height ?? size.height)
                         }
-                        .offset(landing?.offset ?? CGSize(width: offset.width, height: reduced ? 0 : offset.height))
-                        .opacity(closing && landing == nil ? 0 : 1)
+                        .offset(destination?.offset ?? CGSize(width: offset.width, height: reduced ? 0 : offset.height))
+                        .opacity((closing || !expanded) && destination == nil ? 0 : 1)
                     if current.live {
                         Button { playing.toggle() } label: {
                             Label(playing ? "停止" : "动态照片", systemImage: "livephoto")
@@ -192,9 +202,8 @@ struct PhotoBrowser: View {
                 if axis == nil {
                     axis = PagingAxis.lock(x: v.width, y: v.height)
                     if axis == .horizontal, v.width > 0, let photo = current {
-                        var w = CGFloat(max(1, photo.asset.pixelWidth))
-                        var h = CGFloat(max(1, photo.asset.pixelHeight))
-                        if rotated { swap(&w, &h) }
+                        let w = CGFloat(max(1, photo.asset.pixelWidth))
+                        let h = CGFloat(max(1, photo.asset.pixelHeight))
                         let scale = min(width / w, height / h)
                         let frame = CGRect(x: (width - w * scale) / 2, y: (height - h * scale) / 2,
                                            width: w * scale, height: h * scale)
@@ -240,15 +249,15 @@ struct PhotoBrowser: View {
             }
     }
 
+    private func thumbnailTransform(in viewport: CGRect) -> PreviewLanding? {
+        guard !reduced, let photo = current, let tile = locations.visible(id) else { return nil }
+        let pixels = CGSize(width: photo.asset.pixelWidth, height: photo.asset.pixelHeight)
+        return PreviewLanding(image: pixels, viewer: viewport, thumbnail: tile)
+    }
+
     private func returnToGrid(viewport: CGRect) {
         axis = nil
-        let target: PreviewLanding?
-        if !reduced, let photo = current, let tile = locations.visible(id) {
-            let pixels = CGSize(width: photo.asset.pixelWidth, height: photo.asset.pixelHeight)
-            target = PreviewLanding(image: pixels, viewer: viewport, thumbnail: tile)
-        } else {
-            target = nil
-        }
+        let target = thumbnailTransform(in: viewport)
         // Animate the already displayed image from its current drag offset. Only
         // remove the overlay once the image has reached the grid.
         let motion = target == nil ? Animation.easeOut(duration: 0.15)
@@ -263,7 +272,6 @@ struct PhotoBrowser: View {
     private func changePage(_ direction: Int) {
         guard ids.indices.contains(index + direction) else { return }
         playing = false
-        rotated = false
         offset = .zero
         index += direction
         locations.focus = ids[index]

@@ -189,7 +189,7 @@ struct ThumbnailRects: PreferenceKey {
 
     func visible(_ id: String) -> CGRect? {
         guard let frame = frames[id], !frame.isEmpty else { return nil }
-        guard viewport.isEmpty || viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        guard viewport.isEmpty || viewport.intersects(frame) else { return nil }
         return frame
     }
 }
@@ -237,6 +237,9 @@ final class PreviewPresenter: ObservableObject {
         run = request
     }
     func close() {
+        #if os(iOS)
+        GalleryOrientation.restorePortrait()
+        #endif
         run = nil
         selection = nil
         locations.focus = nil
@@ -247,7 +250,6 @@ final class PreviewPresenter: ObservableObject {
 struct PreviewHost: ViewModifier {
     @StateObject private var viewer = PreviewPresenter()
     @EnvironmentObject private var library: Library
-    @Environment(\.accessibilityReduceMotion) private var reduced
     func body(content: Content) -> some View {
         content.environmentObject(viewer)
             .allowsHitTesting(viewer.run == nil)
@@ -258,10 +260,9 @@ struct PreviewHost: ViewModifier {
                                  selection: viewer.selection ?? .constant([]),
                                  locations: viewer.locations, close: viewer.close)
                         .id(run.id)
-                        .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                        .transition(.identity)
                 }
             }
-            .animation(viewer.run == nil || reduced ? nil : .easeOut(duration: 0.18), value: viewer.run?.id)
             .onChange(of: library.status) { _, _ in viewer.close() }
     }
 }

@@ -2,16 +2,67 @@ import SwiftUI
 import Photos
 #if os(iOS)
 import UIKit
+
+@MainActor
+final class GalleryOrientation: NSObject, UIApplicationDelegate {
+    private static var mask: UIInterfaceOrientationMask = .portrait
+    private static weak var activeScene: UIWindowScene?
+    private static var generation = 0
+
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.mask
+    }
+
+    static func toggle(onFailure: @escaping () -> Void) {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { onFailure(); return }
+        activeScene = scene
+        let landscape: Bool
+        if #available(iOS 26, *) { landscape = scene.effectiveGeometry.interfaceOrientation.isLandscape }
+        else { landscape = scene.interfaceOrientation.isLandscape }
+        request(landscape ? .portrait : .landscapeRight, scene: scene, onFailure: onFailure)
+    }
+
+    static func restorePortrait() {
+        guard let scene = activeScene else { return }
+        activeScene = nil
+        request(.portrait, scene: scene, onFailure: nil)
+    }
+
+    private static func request(_ target: UIInterfaceOrientationMask, scene: UIWindowScene,
+                                onFailure: (() -> Void)?) {
+        let old = mask
+        mask = target
+        generation += 1
+        let token = generation
+        let root = scene.keyWindow?.rootViewController
+        root?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in
+            Task { @MainActor in
+                guard token == generation, let onFailure else { return }
+                mask = old
+                root?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                onFailure()
+            }
+        }
+    }
+}
 #endif
 
 @main
 struct ShiguangApp: App {
+    #if os(iOS)
+    @UIApplicationDelegateAdaptor(GalleryOrientation.self) private var orientation
+    #endif
     @StateObject private var library = Library()
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
             GalleryFlow().environmentObject(library).tint(.blue)
                 .task { await library.refresh() }
+                #if os(iOS)
+                .onChange(of: library.status) { _, _ in ThumbnailCache.images.removeAllObjects() }
+                #endif
                 .onChange(of: phase) { _, next in
                     if next == .active { Task { await library.refresh() } }
                 }
@@ -60,6 +111,7 @@ struct Gallery: View {
     @State private var byAddition = false
     @State private var filter = TimelineFilter.all
     @State private var cameraIDs: Set<String>?
+    @State private var timelineCache = TimelineCache()
     @State private var creating = false
     @State private var sharing = false
     @State private var hitMap = TileHitMap()
@@ -69,6 +121,7 @@ struct Gallery: View {
     private var searching: Bool { page == .search }
     @Namespace private var tabSelection
     @State private var albums = false
+    @State private var motion = TabMotion()
     @State private var query = ""
     @State private var scenes = SceneResults()
     @State private var indexedTerm = ""
@@ -132,6 +185,7 @@ struct Gallery: View {
             AlbumPicker(batch: batch) { selection.removeAll(); selecting = false }
         }
         .onChange(of: library.status) { _, _ in
+            timelineCache = TimelineCache()
             creating = false
             sharing = false
             deletion = nil
@@ -220,6 +274,40 @@ struct Gallery: View {
         }
     }
 
+    // Selection and preview changes leave the timeline intact. Retain only
+    // the current grouping and invalidate it when its inputs change.
+    private final class TimelineCache {
+        struct Key: Equatable {
+            let revision: UUID
+            let page: GalleryPage?
+            let today: PhotoDay
+            let mode: TimelineMode
+            let filter: TimelineFilter
+            let byAddition: Bool
+            let cameraIDs: Set<String>?
+            let searchTerm: String
+            let matches: Set<String>
+        }
+
+        var key: Key?
+        var items: [Photo] = []
+        var groups: [PhotoGroup] = []
+    }
+
+    private var projection: TimelineCache {
+        let key = TimelineCache.Key(revision: library.snapshot.revision, page: page,
+                                    today: PhotoDay(Date(), calendar: Calendar(identifier: .gregorian)),
+                                    mode: mode, filter: filter, byAddition: byAddition,
+                                    cameraIDs: filter == .camera ? cameraIDs : nil,
+                                    searchTerm: searchTerm, matches: indexedTerm == searchTerm ? scenes.matches : [])
+        if timelineCache.key != key {
+            timelineCache.items = filtered
+            timelineCache.groups = sections(timelineCache.items, today: key.today)
+            timelineCache.key = key
+        }
+        return timelineCache
+    }
+
     private var filtered: [Photo] {
         var photos = albumID.map { (library.snapshot.albumPhotos[$0] ?? []).compactMap { library.snapshot.byID[$0] } }
             ?? library.snapshot.photos(in: scope)
@@ -243,10 +331,8 @@ struct Gallery: View {
         }
     }
 
-    private func sections(_ items: [Photo]) -> [PhotoGroup] {
+    private func sections(_ items: [Photo], today: PhotoDay) -> [PhotoGroup] {
         var result = [PhotoGroup]()
-        let calendar = Calendar(identifier: .gregorian)
-        let today = PhotoDay(Date(), calendar: calendar)
         for photo in items {
             let date = byAddition ? photo.addedDay : photo.day
             let title = mode == .flat ? "" : date?.title(mode) ?? "日期未知"
@@ -270,13 +356,14 @@ struct Gallery: View {
     private var gallery: some View {
         ZStack(alignment: .bottom) {
             if page == nil {
-                GalleryPager(albums: $albums, enabled: !selecting && run == nil) {
+                GalleryPager(albums: $albums, motion: motion, enabled: !selecting && run == nil) {
                     timeline
                 } albumView: {
                     AlbumHome(categories: library.snapshot.categories,
-                              openScope: { openPage(.category($0)) },
-                              openAlbum: { openPage(.album($0)) },
-                              openRun: { viewer.open($0, from: memories) }, thumbnails: memories, openPage: openPage)
+                              openScope: { if motion.acceptsTap { openPage(.category($0)) } },
+                              openAlbum: { if motion.acceptsTap { openPage(.album($0)) } },
+                              openRun: { if motion.acceptsTap { viewer.open($0, from: memories) } },
+                              thumbnails: memories, openPage: { if motion.acceptsTap { openPage($0) } })
                 }
             } else {
                 timeline
@@ -293,8 +380,9 @@ struct Gallery: View {
     }
 
     private var timeline: some View {
-        let items = filtered
-        let groups = sections(items)
+        let data = projection
+        let items = data.items
+        let groups = data.groups
         return VStack(spacing: 0) {
             if page == nil || selecting || searching { header(items) }
             searchStatus
@@ -448,7 +536,7 @@ struct Gallery: View {
     }
 
     private func groupHeader(_ group: PhotoGroup) -> some View {
-        let ids = group.photos.map(\.id)
+        let ids = selecting ? group.photos.map(\.id) : []
         return HStack {
             HStack(spacing: 9) {
                 Text(group.title.isEmpty ? "全部" : group.title).fixedSize()
@@ -472,13 +560,15 @@ struct Gallery: View {
         BadgedTile(photo: photo,
                    selected: selecting ? selection.contains(photo.id) : nil, dense: mode.columns > 4)
             .modifier(TileInteraction(selecting: selecting, tap: {
+                guard motion.acceptsTap else { return }
                 focused = false
-                let items = selecting ? filtered : group.photos
+                let items = selecting ? projection.items : group.photos
                 if let index = items.firstIndex(where: { $0.id == photo.id }) {
                     viewer.open(Run(ids: items.map(\.id), previewIndex: index), from: thumbnails,
                                 selection: selecting ? $selection : nil)
                 }
             }, select: {
+                guard motion.acceptsTap else { return }
                 focused = false
                 if selecting { selection.toggleGroup([photo.id]); return }
                 selection = [photo.id]
@@ -540,7 +630,8 @@ struct Gallery: View {
                 ForEach([false, true], id: \.self) { isAlbum in
                     let selected = isAlbum == albums
                     action(isAlbum ? "影集" : "照片", icon: isAlbum ? "sparkles.rectangle.stack" : "photo.fill") {
-                        withAnimation(animation) { albums = isAlbum }
+                        guard motion.acceptsTap, albums != isAlbum else { return }
+                        motion.settle(on: isAlbum, selection: $albums, reduced: reduced)
                     }
                     .background {
                         if selected {
@@ -552,7 +643,7 @@ struct Gallery: View {
                 }
             }.padding(2).frame(width: 174).floatingSurface()
             Button {
-                openPage(.search)
+                if motion.acceptsTap { openPage(.search) }
             } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 22, weight: .medium))
                     .frame(width: 58, height: 58).contentShape(Circle())
@@ -692,17 +783,52 @@ private struct PageHeader<Menus: View>: ViewModifier {
     }
 }
 
-// Both scroll views stay mounted, so a tab change preserves the user's position.
+// The gate stays closed through the snap animation, including a cancelled swipe.
+// Action closures check it as well as the visual disabled state, since UIKit
+// can deliver a button release before SwiftUI has redrawn the hierarchy.
+@MainActor @Observable
+private final class TabMotion {
+    enum Phase { case idle, dragging, settling }
+    private(set) var phase = Phase.idle
+    private(set) var drag: CGFloat = 0
+    var acceptsTap: Bool { phase == .idle }
+    var locked: Bool { phase != .idle }
+
+    func update(_ dx: CGFloat, width: CGFloat, albums: Bool) {
+        guard phase != .settling else { return }
+        phase = .dragging
+        drag = albums ? min(width, max(0, dx)) : max(-width, min(0, dx))
+    }
+
+    func settle(on target: Bool, selection: Binding<Bool>, reduced: Bool) {
+        guard phase != .settling else { return }
+        phase = .settling
+        withAnimation(reduced ? nil : .snappy(duration: 0.24, extraBounce: 0), completionCriteria: .removed) {
+            selection.wrappedValue = target
+            drag = 0
+        } completion: {
+            // A swipe at the outer boundary may have no distance to animate.
+            Task { @MainActor in
+                await Task.yield()
+                self.phase = .idle
+            }
+        }
+    }
+}
+
 private struct GalleryPager<Photos: View, Albums: View>: View {
     @Binding var albums: Bool
+    let motion: TabMotion
     let enabled: Bool
     let photos: Photos
     let albumView: Albums
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @GestureState private var drag: CGFloat = 0
+    @State private var visible = false
 
-    init(albums: Binding<Bool>, enabled: Bool, @ViewBuilder photos: () -> Photos, @ViewBuilder albumView: () -> Albums) {
+    init(albums: Binding<Bool>, motion: TabMotion, enabled: Bool,
+         @ViewBuilder photos: () -> Photos, @ViewBuilder albumView: () -> Albums) {
         _albums = albums
+        self.motion = motion
         self.enabled = enabled
         self.photos = photos()
         self.albumView = albumView()
@@ -711,27 +837,112 @@ private struct GalleryPager<Photos: View, Albums: View>: View {
     var body: some View {
         GeometryReader { bounds in
             let width = bounds.size.width
-            let offset = (albums ? -width : 0) + (enabled && !reduced ? drag : 0)
+            let offset = (albums ? -width : 0) + (reduced ? 0 : motion.drag)
             HStack(spacing: 0) {
                 photos.frame(width: width, height: bounds.size.height)
-                    .allowsHitTesting(!albums).accessibilityHidden(albums)
+                    .contentShape(Rectangle()).allowsHitTesting(!albums).accessibilityHidden(albums)
                 albumView.frame(width: width, height: bounds.size.height)
-                    .allowsHitTesting(albums).accessibilityHidden(!albums)
+                    .contentShape(Rectangle()).allowsHitTesting(albums).accessibilityHidden(!albums)
             }
             .offset(x: offset)
-            .animation(reduced || drag != 0 ? nil : .snappy(duration: 0.25), value: offset)
             .frame(width: width, height: bounds.size.height, alignment: .leading)
             .contentShape(Rectangle())
-            .simultaneousGesture(DragGesture(minimumDistance: 16, coordinateSpace: .local)
-                .updating($drag) { value, state, _ in
-                    let v = value.translation
-                    guard enabled, abs(v.width) > abs(v.height) * 1.5 else { return }
-                    state = albums ? min(width, max(0, v.width)) : max(-width, min(0, v.width))
+            .scrollDisabled(motion.locked)
+            .disabled(motion.locked)
+            #if os(iOS)
+            .allowsHitTesting(!motion.locked)
+            .background {
+                PagerPan(enabled: enabled && visible, motion: motion, albums: $albums, reduced: reduced)
+            }
+            #else
+            .simultaneousGesture(DragGesture(minimumDistance: 12)
+                .onChanged { value in
+                    guard enabled, abs(value.translation.width) > abs(value.translation.height) else { return }
+                    motion.update(value.translation.width, width: width, albums: albums)
                 }.onEnded { value in
-                    guard enabled else { return }
+                    guard motion.phase == .dragging else { return }
                     let direction = GallerySwipe.direction(value.translation, predicted: value.predictedEndTranslation)
-                    if direction != 0 { albums = direction > 0 }
+                    motion.settle(on: direction == 0 ? albums : direction > 0, selection: $albums, reduced: reduced)
                 }, including: enabled ? .all : .subviews)
+            #endif
         }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
     }
 }
+
+#if os(iOS)
+// Observe touches above both vertical scroll views. The pan must fail early for
+// vertical motion, and own the entire sequence once a horizontal swipe begins.
+private struct PagerPan: UIViewRepresentable {
+    let enabled: Bool
+    let motion: TabMotion
+    @Binding var albums: Bool
+    let reduced: Bool
+
+    final class Anchor: UIView, UIGestureRecognizerDelegate {
+        var host: PagerPan?
+        lazy var pan: UIPanGestureRecognizer = {
+            let p = UIPanGestureRecognizer(target: self, action: #selector(handle(_:)))
+            p.delegate = self
+            p.maximumNumberOfTouches = 1
+            p.cancelsTouchesInView = true
+            return p
+        }()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            pan.view?.removeGestureRecognizer(pan)
+            window?.addGestureRecognizer(pan)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let host, host.enabled, host.motion.acceptsTap,
+                  window != nil, bounds.contains(touch.location(in: self)) else { return false }
+            return true
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === pan, let host, host.enabled, host.motion.acceptsTap else { return false }
+            let delta = pan.translation(in: self)
+            return GallerySwipe.startsHorizontal(delta == .zero ? pan.velocity(in: self) : delta)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard let scroll = other.view as? UIScrollView else { return false }
+            return other === scroll.panGestureRecognizer
+        }
+
+        @objc private func handle(_ pan: UIPanGestureRecognizer) {
+            guard let host else { return }
+            let translation = pan.translation(in: self)
+            switch pan.state {
+            case .began, .changed:
+                host.motion.update(translation.x, width: bounds.width, albums: host.albums)
+            case .ended, .failed, .cancelled:
+                guard host.motion.phase == .dragging else { return }
+                let predicted = translation.x + pan.velocity(in: self).x * 0.18
+                let target = GallerySwipe.destination(albums: host.albums, x: translation.x,
+                                                      predictedX: predicted, cancelled: pan.state != .ended)
+                host.motion.settle(on: target, selection: host.$albums, reduced: host.reduced)
+            default: break
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> Anchor {
+        let anchor = Anchor()
+        anchor.isUserInteractionEnabled = false
+        return anchor
+    }
+    func updateUIView(_ anchor: Anchor, context: Context) {
+        anchor.host = self
+        anchor.pan.isEnabled = enabled
+    }
+    static func dismantleUIView(_ anchor: Anchor, coordinator: ()) {
+        anchor.pan.view?.removeGestureRecognizer(anchor.pan)
+        anchor.host = nil
+    }
+}
+#endif
