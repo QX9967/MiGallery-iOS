@@ -9,6 +9,45 @@ struct EditError: LocalizedError {
     init(_ text: String) { errorDescription = text }
 }
 
+extension PhotoLook {
+    private var recipe: (red: Double, green: Double, blue: Double, contrast: Double, chroma: Double) {
+        switch preset {
+        case .amber:    return ( 0.22, -0.04, -0.32,  0.11,  0.06)
+        case .gold:     return ( 0.21,  0.10, -0.22,  0.04,  0.09)
+        case .rose:     return ( 0.24, -0.08,  0.04, -0.08,  0.02)
+        case .coolRose: return ( 0.08, -0.10,  0.21,  0.10, -0.04)
+        case .standard: return ( 0,     0,     0,     0,     0)
+        case .vivid:    return (-0.02,  0.02,  0.06,  0.36,  0.25)
+        case .airy:     return ( 0.14,  0.22,  0.28, -0.16, -0.08)
+        case .quiet:    return (-0.23, -0.04,  0.08,  0.08, -0.25)
+        case .film:     return ( 0.11,  0.01, -0.16, -0.25, -0.32)
+        }
+    }
+
+    func apply(to input: CIImage) -> CIImage {
+        guard !isNeutral else { return input }
+        let mix = Double(intensity) / 100
+        let base = recipe
+        let chroma = Double(color) / 100
+        let saturation = 1 + mix * (base.chroma + chroma * (chroma < 0 ? 1 + base.chroma : 0.72))
+        // Work in perceptual RGB. The curve x + x(1-x)(a + b(2x-1)) anchors
+        // black and white. Limit its slope so extreme settings stay monotonic.
+        func curve(_ bias: Double) -> CIVector {
+            let b = mix * base.contrast
+            let limit = 0.98 - max(0, b)
+            let a = min(limit, max(-limit, mix * (bias + Double(tone) * 0.0065)))
+            return CIVector(x: 0, y: 1 + a - b, z: 3 * b - a, w: -2 * b)
+        }
+        return input.applyingFilter("CILinearToSRGBToneCurve")
+            .applyingFilter("CIColorPolynomial", parameters: [
+                "inputRedCoefficients": curve(base.red), "inputGreenCoefficients": curve(base.green),
+                "inputBlueCoefficients": curve(base.blue)
+            ])
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: saturation])
+            .applyingFilter("CISRGBToneCurveToLinear")
+    }
+}
+
 extension MediaAdjustments {
     func orientedSize(_ size: CGSize) -> CGSize {
         turns % 2 == 0 ? size : CGSize(width: size.height, height: size.width)
@@ -88,6 +127,7 @@ extension MediaAdjustments {
             .translatedBy(x: -rect.minX, y: -rect.minY)
         var cropped = image.clampedToExtent().transformed(by: transform)
             .cropped(to: CGRect(origin: .zero, size: size))
+        cropped = look.apply(to: cropped)
         if style != .original && strength > 0 {
             let (r, g, b) = style.rgb
             func gain(_ value: Double) -> CGFloat { 1 + strength * (value - 1) }

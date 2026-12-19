@@ -99,6 +99,39 @@ struct MediaChecks {
         }
         precondition(samples.count == ToneStyle.allCases.count)
         print("PASS — distinct tone styles and zero intensity")
+        let patch = CIImage(color: CIColor(red: 0.58, green: 0.39, blue: 0.27)).cropped(to: bounds)
+        var styled = MediaAdjustments()
+        var previews = Set<[UInt8]>()
+        for preset in PhotoLook.Preset.allCases {
+            styled.look = PhotoLook(preset: preset)
+            previews.insert(pixel(styled.render(patch), 30))
+            styled.look.intensity = 0
+            precondition(pixel(styled.render(patch), 30) == pixel(patch, 30))
+        }
+        precondition(previews.count == PhotoLook.Preset.allCases.count)
+        styled.look = PhotoLook(tone: -100)
+        let dark = pixel(styled.render(gray), 20)
+        styled.look.tone = 100
+        let bright = pixel(styled.render(gray), 20)
+        precondition(dark[0] < pixel(gray, 20)[0] && bright[0] > pixel(gray, 20)[0])
+        styled.look = PhotoLook(color: -100)
+        let mono = pixel(styled.render(patch), 20)
+        precondition(abs(Int(mono[0]) - Int(mono[2])) <= 1)
+        styled.look.color = 100
+        let vivid = pixel(styled.render(patch), 20)
+        precondition(vivid[0] > pixel(patch, 20)[0] && vivid[2] < pixel(patch, 20)[2])
+        styled.look = PhotoLook(preset: .rose, tone: -30, color: 26, intensity: 65)
+        styled.ratio = 1
+        styled.style = .cool
+        styled.exposure = 0.2
+        let preview = pixel(styled.render(patch, outputSize: CGSize(width: 90, height: 90)), 40)
+        let jpeg = folder.appendingPathComponent("style.jpg")
+        try context.writeJPEGRepresentation(of: styled.render(patch), to: jpeg, colorSpace: rgb)
+        let saved = CIImage(contentsOf: jpeg)!
+        precondition(saved.extent.size == CGSize(width: 180, height: 180))
+        let exported = pixel(saved, 80)
+        precondition(zip(preview, exported).allSatisfy { abs(Int($0) - Int($1)) < 5 })
+        print("PASS — style presets, axes, zero intensity, preview and JPEG", preview, exported)
         let cropped = edit.render(sample)
         precondition(cropped.extent.size == CGSize(width: 180, height: 180))
         precondition(pixel(cropped, 5)[0] > 220 && pixel(cropped, 35)[2] > 220)

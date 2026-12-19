@@ -195,6 +195,34 @@ struct EditorMark: Codable, Equatable {
     }
 }
 
+struct PhotoLook: Codable, Equatable {
+    enum Preset: String, CaseIterable, Codable {
+        case amber = "琥珀", gold = "金色", rose = "玫瑰", coolRose = "冷玫瑰"
+        case standard = "标准"
+        case vivid = "鲜明", airy = "通透", quiet = "静谧", film = "复古"
+    }
+
+    var preset: Preset = .standard
+    var tone = 0
+    var color = 0
+    var intensity = 100
+    var isNeutral: Bool { intensity == 0 || (preset == .standard && tone == 0 && color == 0) }
+
+    // Grid coordinates are normalized, with the origin at the top left.
+    var point: CGPoint {
+        CGPoint(x: 0.5 + Double(color) / 200, y: 0.5 - Double(tone) / 200)
+    }
+
+    mutating func move(to point: CGPoint) {
+        func axis(_ value: Double) -> Int {
+            let n = Int((min(1, max(-1, value)) * 100).rounded())
+            return abs(n) <= 2 ? 0 : n
+        }
+        color = axis(2 * point.x - 1)
+        tone = axis(1 - 2 * point.y)
+    }
+}
+
 struct MediaAdjustments: Codable, Equatable {
     var turns = 0
     var mirrored = false
@@ -221,6 +249,12 @@ struct MediaAdjustments: Codable, Equatable {
     var vertical = 0.5
     var style = ToneStyle.original
     var strength = 0.8
+    // Optional so edits made before the style panel still decode.
+    private var photographicStyle: PhotoLook?
+    var look: PhotoLook {
+        get { photographicStyle ?? PhotoLook() }
+        set { photographicStyle = newValue == PhotoLook() ? nil : newValue }
+    }
     var brightness = 0.0
     var contrast = 1.0
     var saturation = 1.0

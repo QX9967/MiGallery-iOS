@@ -3,12 +3,14 @@ import SwiftUI
 import CoreImage
 
 enum EditPanel: String, CaseIterable {
+    case looks = "风格"
     case live = "动态照片", crop = "裁切", adjust = "调节", style = "滤镜"
     case mark = "标记"
     case movie = "剪辑", music = "音乐", text = "文字", format = "画幅"
 
     var icon: String {
         switch self {
+        case .looks: return "circle.grid.3x3.fill"
         case .crop: return "crop"
         case .adjust: return "slider.horizontal.3"
         case .style: return "camera.filters"
@@ -30,7 +32,7 @@ struct ToolStrip: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var tabs: [EditPanel] {
         if video { return [.movie, .music, .text, .format, .adjust, .style] }
-        return (live ? [.live] : []) + [.crop, .adjust, .style, .mark]
+        return (live ? [.live] : []) + [.looks, .crop, .adjust, .style, .mark]
     }
 
     var body: some View {
@@ -56,7 +58,7 @@ struct ToolStrip: View {
             .onChange(of: panel) { _, value in
                 withAnimation(reduced ? nil : .snappy(duration: 0.24)) { proxy.scrollTo(value, anchor: .center) }
             }
-        }.frame(maxWidth: video || live ? .infinity : 300).frame(height: 61)
+        }.frame(maxWidth: video || live ? .infinity : 368).frame(height: 61)
     }
 }
 
@@ -289,7 +291,8 @@ struct CropTools: View {
 
 struct StyleSample: View {
     let image: CIImage?
-    let style: ToneStyle
+    var style: ToneStyle = .original
+    var preset: PhotoLook.Preset = .standard
     @State private var thumbnail: CGImage?
     var body: some View {
         Color.gray.opacity(0.16).overlay {
@@ -298,6 +301,7 @@ struct StyleSample: View {
             guard let image else { return }
             var value = MediaAdjustments()
             value.style = style
+            value.look = PhotoLook(preset: preset)
             value.ratio = 1
             let adjusted = value.render(image, outputSize: CGSize(width: 150, height: 150))
             let cg = await Task.detached { EditSource.context.createCGImage(adjusted, from: adjusted.extent) }.value

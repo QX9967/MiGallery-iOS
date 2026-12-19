@@ -37,6 +37,7 @@ struct MediaEditor: View {
     @State private var loadingFrame = false
     @State private var beforeMute = 1.0
     @State private var comparing = false
+    @State private var customizingLook = false
     @State private var trimming = false
     @State private var discard = false
     @State private var musicPicker = false
@@ -67,7 +68,11 @@ struct MediaEditor: View {
         Binding(get: { edit }, set: { new in change { $0.edit = new } })
     }
     private var movie: MovieProject? { history.value.project ?? base }
-    private var changed: Bool { history.value != EditSession() }
+    private var changed: Bool {
+        var value = history.value
+        if value.edit.look.isNeutral { value.edit.look = PhotoLook() }
+        return value != EditSession()
+    }
     private var crop: Bool { panel == .crop || panel == .format }
     private var compact: Bool { verticalSize == .compact }
     private var videoCopy: Bool { history.value.videoCopy || (photo.live && (edit.start > 0 || edit.end != nil)) }
@@ -87,7 +92,7 @@ struct MediaEditor: View {
             .preferredColorScheme(.light)
             .disabled(busy != nil)
             .interactiveDismissDisabled(changed || busy != nil)
-            .edgeBack(enabled: busy == nil && !crop && panel != .mark && panel != .live && !photo.video) { cancel() }
+            .edgeBack(enabled: busy == nil && !crop && panel != .mark && panel != .live && panel != .looks && !photo.video) { cancel() }
             .overlay {
                 if let busy {
                     ZStack {
@@ -266,6 +271,7 @@ struct MediaEditor: View {
                           interacting: $cropInteracting, track: track)
             } else if let image = comparing ? original : preview {
                 Image(decorative: image, scale: 1).resizable().scaledToFit()
+                    .onTapGesture { if customizingLook { customizingLook = false } }
                     .overlay {
                         if let stroke = currentStroke { InkPreview(mark: stroke) }
                     }
@@ -292,6 +298,9 @@ struct MediaEditor: View {
                 case .movie, .live: timeline
                 case .crop, .format: CropTools(edit: binding, live: photo.live && !videoCopy, track: track, screenRatio: screenRatio)
                 case .adjust: TuningPanel(edit: binding, track: track, enhance: enhance)
+                case .looks:
+                    PhotoStylePanel(image: frame, look: binding.look, expanded: $customizingLook,
+                                    small: compact || screenRatio > 0.53, track: track)
                 case .style: filters
                 case .mark:
                     MarkTray(tool: $tool, ink: $ink, width: $width) { item in
@@ -318,12 +327,26 @@ struct MediaEditor: View {
 
     private var compareBar: some View {
         HStack {
+            if panel == .looks {
+                if customizingLook {
+                    Button { customizingLook = false } label: { icon("chevron.backward") }
+                        .accessibilityLabel("返回风格列表")
+                }
+                Button("还原") { binding.look.wrappedValue = PhotoLook() }
+                    .font(.subheadline).frame(minWidth: 44, minHeight: 44)
+                    .disabled(edit.look == PhotoLook()).accessibilityLabel("还原风格")
+            }
             Spacer()
             icon("rectangle.split.2x1").foregroundStyle(.black.opacity(changed ? 1 : 0.24))
                 .gesture(DragGesture(minimumDistance: 0).onChanged { _ in comparing = true }
                     .onEnded { _ in comparing = false })
                 .accessibilityLabel("按住对比原图").accessibilityAddTraits(.isButton)
                 .accessibilityAction { comparing.toggle() }
+        }.overlay {
+            if panel == .looks {
+                Text(edit.look.preset.rawValue).font(.system(size: 16, weight: .medium))
+                    .padding(.horizontal, 13).padding(.vertical, 5).background(.white, in: Capsule())
+            }
         }.padding(.horizontal, 12).frame(height: 49)
     }
 
@@ -460,6 +483,7 @@ struct MediaEditor: View {
     private func select(_ next: EditPanel) {
         stop()
         comparing = false
+        customizingLook = false
         withAnimation(animation) {
             trimming = photo.video && next == .movie && panel == .movie && !trimming
             panel = next
