@@ -1,0 +1,223 @@
+// !$*UTF8*$!
+{
+archiveVersion = 1;
+classes = {
+};
+objectVersion = 56;
+objects = {
+A00000000000000000000001 = {
+isa = "PBXFileReference";
+lastKnownFileType = "sourcecode.swift";
+path = "Library.swift";
+sourceTree = "<group>";
+};
+A00000000000000000000002 = {
+isa = "PBXBuildFile";
+fileRef = "A00000000000000000000001";
+};
+A00000000000000000000003 = {
+isa = "PBXFileReference";
+lastKnownFileType = "sourcecode.swift";
+path = "Review.swift";
+sourceTree = "<group>";
+};
+A00000000000000000000004 = {
+isa = "PBXBuildFile";
+fileRef = "A00000000000000000000003";
+};
+A00000000000000000000005 = {
+isa = "PBXFileReference";
+lastKnownFileType = "sourcecode.swift";
+path = "ShiguangApp.swift";
+sourceTree = "<group>";
+};
+A00000000000000000000006 = {
+isa = "PBXBuildFile";
+fileRef = "A00000000000000000000005";
+};
+A00000000000000000000007 = {
+isa = "PBXFileReference";
+lastKnownFileType = "sourcecode.swift";
+path = "Sorting.swift";
+sourceTree = "<group>";
+};
+A00000000000000000000008 = {
+isa = "PBXBuildFile";
+fileRef = "A00000000000000000000007";
+};
+A00000000000000000000009 = {
+isa = "PBXFileReference";
+lastKnownFileType = "sourcecode.swift";
+path = "Views.swift";
+sourceTree = "<group>";
+};
+A0000000000000000000000A = {
+isa = "PBXBuildFile";
+fileRef = "A00000000000000000000009";
+};
+A0000000000000000000000B = {
+isa = "PBXFileReference";
+explicitFileType = "wrapper.application";
+includeInIndex = 0;
+path = "Shiguang.app";
+sourceTree = "BUILT_PRODUCTS_DIR";
+};
+A0000000000000000000000C = {
+isa = "PBXGroup";
+children = ("A0000000000000000000000B",);
+sourceTree = "<group>";
+name = "Products";
+};
+A0000000000000000000000D = {
+isa = "PBXFileReference";
+lastKnownFileType = "folder.assetcatalog";
+path = "Assets.xcassets";
+sourceTree = "<group>";
+};
+A0000000000000000000000E = {
+isa = "PBXBuildFile";
+fileRef = "A0000000000000000000000D";
+};
+A0000000000000000000000F = {
+isa = "PBXGroup";
+children = ("A00000000000000000000001","A00000000000000000000003","A00000000000000000000005","A00000000000000000000007","A00000000000000000000009",);
+sourceTree = "<group>";
+path = "Sources";
+};
+A00000000000000000000010 = {
+isa = "PBXGroup";
+children = ("A0000000000000000000000F","A0000000000000000000000D","A0000000000000000000000C",);
+sourceTree = "<group>";
+};
+A00000000000000000000011 = {
+isa = "PBXSourcesBuildPhase";
+buildActionMask = 2147483647;
+files = ("A00000000000000000000002","A00000000000000000000004","A00000000000000000000006","A00000000000000000000008","A0000000000000000000000A",);
+runOnlyForDeploymentPostprocessing = 0;
+};
+A00000000000000000000012 = {
+isa = "PBXFrameworksBuildPhase";
+buildActionMask = 2147483647;
+files = ();
+runOnlyForDeploymentPostprocessing = 0;
+};
+A00000000000000000000013 = {
+isa = "PBXResourcesBuildPhase";
+buildActionMask = 2147483647;
+files = ("A0000000000000000000000E",);
+runOnlyForDeploymentPostprocessing = 0;
+};
+A00000000000000000000014 = {
+isa = "XCBuildConfiguration";
+name = "Debug";
+buildSettings = {
+SDKROOT = "iphoneos";
+IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+SWIFT_VERSION = "5.0";
+CLANG_ENABLE_MODULES = "YES";
+CLANG_ENABLE_OBJC_ARC = "YES";
+SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+ONLY_ACTIVE_ARCH = "YES";
+};
+};
+A00000000000000000000015 = {
+isa = "XCBuildConfiguration";
+name = "Release";
+buildSettings = {
+SDKROOT = "iphoneos";
+IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+SWIFT_VERSION = "5.0";
+CLANG_ENABLE_MODULES = "YES";
+CLANG_ENABLE_OBJC_ARC = "YES";
+};
+};
+A00000000000000000000016 = {
+isa = "XCConfigurationList";
+buildConfigurations = ("A00000000000000000000014","A00000000000000000000015",);
+defaultConfigurationIsVisible = 0;
+defaultConfigurationName = "Release";
+};
+A00000000000000000000017 = {
+isa = "XCBuildConfiguration";
+name = "Debug";
+buildSettings = {
+PRODUCT_NAME = "$(TARGET_NAME)";
+TARGETED_DEVICE_FAMILY = "1";
+PRODUCT_BUNDLE_IDENTIFIER = "app.shiguang.photopick.jm20261219";
+CODE_SIGN_STYLE = "Automatic";
+SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+SUPPORTS_MACCATALYST = "NO";
+MARKETING_VERSION = "0.1";
+CURRENT_PROJECT_VERSION = "1";
+GENERATE_INFOPLIST_FILE = "YES";
+INFOPLIST_KEY_CFBundleDisplayName = "拾光";
+INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于浏览和标记照片，并在你确认后加入相簿或批量删除。";
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于将选中的照片加入系统相簿。";
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
+INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait";
+ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
+SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+ONLY_ACTIVE_ARCH = "YES";
+};
+};
+A00000000000000000000018 = {
+isa = "XCBuildConfiguration";
+name = "Release";
+buildSettings = {
+PRODUCT_NAME = "$(TARGET_NAME)";
+TARGETED_DEVICE_FAMILY = "1";
+PRODUCT_BUNDLE_IDENTIFIER = "app.shiguang.photopick.jm20261219";
+CODE_SIGN_STYLE = "Automatic";
+SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+SUPPORTS_MACCATALYST = "NO";
+MARKETING_VERSION = "0.1";
+CURRENT_PROJECT_VERSION = "1";
+GENERATE_INFOPLIST_FILE = "YES";
+INFOPLIST_KEY_CFBundleDisplayName = "拾光";
+INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于浏览和标记照片，并在你确认后加入相簿或批量删除。";
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于将选中的照片加入系统相簿。";
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
+INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait";
+ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
+};
+};
+A00000000000000000000019 = {
+isa = "XCConfigurationList";
+buildConfigurations = ("A00000000000000000000017","A00000000000000000000018",);
+defaultConfigurationIsVisible = 0;
+defaultConfigurationName = "Release";
+};
+A0000000000000000000001A = {
+isa = "PBXNativeTarget";
+buildConfigurationList = "A00000000000000000000019";
+buildPhases = ("A00000000000000000000011","A00000000000000000000012","A00000000000000000000013",);
+buildRules = ();
+dependencies = ();
+name = "Shiguang";
+productName = "Shiguang";
+productReference = "A0000000000000000000000B";
+productType = "com.apple.product-type.application";
+};
+A0000000000000000000001B = {
+isa = "PBXProject";
+attributes = {
+BuildIndependentTargetsInParallel = "YES";
+};
+buildConfigurationList = "A00000000000000000000016";
+compatibilityVersion = "Xcode 14.0";
+developmentRegion = "zh-Hans";
+hasScannedForEncodings = 0;
+knownRegions = ("zh-Hans","Base",);
+mainGroup = "A00000000000000000000010";
+productRefGroup = "A0000000000000000000000C";
+projectDirPath = "";
+projectRoot = "";
+targets = ("A0000000000000000000001A",);
+};
+};
+rootObject = "A0000000000000000000001B";
+}
