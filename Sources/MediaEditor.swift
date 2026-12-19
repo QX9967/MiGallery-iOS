@@ -767,6 +767,9 @@ private struct CropStage: View {
     let track: (Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var initial: MediaAdjustments?
+    @State private var draft: MediaAdjustments?
+    @GestureState private var dragging = false
+    @GestureState private var magnifying = false
     @State private var pinching = false
     @State private var corner: CGPoint?
 
@@ -784,7 +787,7 @@ private struct CropStage: View {
     var body: some View {
         GeometryReader { g in
             let area = CGRect(origin: .zero, size: g.size).insetBy(dx: 23, dy: 22)
-            let crop = selection(edit)
+            let crop = selection(draft ?? edit)
             let focus = corner != nil ? selection(initial ?? edit) : crop
             let scale = max(0.001, min(area.width / focus.width, area.height / focus.height))
             let x = area.midX - focus.midX * scale
@@ -808,44 +811,61 @@ private struct CropStage: View {
             }
             .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
             .clipped().contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 1).onChanged { drag in
-                guard !pinching else { return }
-                if initial == nil {
-                    let point = drag.startLocation
-                    guard frame.insetBy(dx: -22, dy: -22).contains(point) else { return }
-                    if min(abs(point.x - frame.minX), abs(point.x - frame.maxX)) <= 28 &&
-                        min(abs(point.y - frame.minY), abs(point.y - frame.maxY)) <= 28 {
-                        corner = CGPoint(x: point.x < frame.midX ? 0 : 1, y: point.y < frame.midY ? 0 : 1)
+            .gesture(DragGesture(minimumDistance: 1)
+                .updating($dragging) { _, active, _ in active = true }
+                .onChanged { drag in
+                    guard !pinching else { return }
+                    if initial == nil {
+                        let point = drag.startLocation
+                        guard frame.insetBy(dx: -22, dy: -22).contains(point) else { return }
+                        let nearX = min(abs(point.x - frame.minX), abs(point.x - frame.maxX))
+                        let nearY = min(abs(point.y - frame.minY), abs(point.y - frame.maxY))
+                        let free = liveAspect == nil && edit.cropPreset == "自由"
+                        if (nearX <= 28 && nearY <= 28) || (free && min(nearX, nearY) <= 16) {
+                            corner = CGPoint(x: nearX > 28 ? 0.5 : point.x < frame.midX ? 0 : 1,
+                                             y: nearY > 28 ? 0.5 : point.y < frame.midY ? 0 : 1)
+                        }
+                        begin()
                     }
-                    begin()
-                }
-                guard let start = initial else { return }
-                let old = selection(start)
-                let dx = drag.translation.width / scale
-                let dy = drag.translation.height / scale
-                var next = start
-                if let corner {
-                    let u = dx / old.width * (corner.x == 0 ? 1 : -1)
-                    let v = dy / old.height * (corner.y == 0 ? 1 : -1)
-                    let locked = liveAspect ?? (start.cropPreset == "自由" ? nil : start.ratio)
-                    next.resizeCorner(in: bounds, left: corner.x == 0, top: corner.y == 0,
-                                      dx: u, dy: v, initial: start, lockedRatio: locked)
-                    if liveAspect != nil { next.ratio = start.ratio }
-                } else {
-                    let maxX = bounds.width - old.width
-                    let maxY = bounds.height - old.height
-                    if maxX > 0.01 { next.horizontal = min(1, max(0, start.horizontal - dx / maxX)) }
-                    if maxY > 0.01 { next.vertical = min(1, max(0, start.vertical - dy / maxY)) }
-                }
-                edit = next
-            }.onEnded { _ in if !pinching { finish() } })
-            .simultaneousGesture(MagnifyGesture().onChanged { gesture in
-                pinching = true
-                corner = nil
-                begin()
-                edit.zoom = max(1, min(4, (initial?.zoom ?? 1) * gesture.magnification))
-            }.onEnded { _ in pinching = false; finish() })
-            .onDisappear { if interacting { finish() } }
+                    guard let start = initial else { return }
+                    let old = selection(start)
+                    let dx = drag.translation.width / scale
+                    let dy = drag.translation.height / scale
+                    var next = start
+                    if let corner {
+                        let u = corner.x == 0.5 ? 0 : dx / old.width * (corner.x == 0 ? 1 : -1)
+                        let v = corner.y == 0.5 ? 0 : dy / old.height * (corner.y == 0 ? 1 : -1)
+                        let locked = liveAspect ?? (start.cropPreset == "自由" ? nil : start.ratio)
+                        next.resizeCorner(in: bounds, left: corner.x == 0, top: corner.y == 0,
+                                          dx: u, dy: v, initial: start, lockedRatio: locked)
+                        if liveAspect != nil { next.ratio = start.ratio }
+                    } else {
+                        let maxX = bounds.width - old.width
+                        let maxY = bounds.height - old.height
+                        if maxX > 0.01 { next.horizontal = min(1, max(0, start.horizontal - dx / maxX)) }
+                        if maxY > 0.01 { next.vertical = min(1, max(0, start.vertical - dy / maxY)) }
+                    }
+                    draft = next
+                }.onEnded { _ in if !pinching { finish() } })
+            .simultaneousGesture(MagnifyGesture().updating($magnifying) { _, active, _ in active = true }
+                .onChanged { gesture in
+                    if !pinching {
+                        pinching = true
+                        corner = nil
+                        begin()
+                        initial = draft ?? edit
+                    }
+                    guard var next = initial else { return }
+                    let point = gesture.startLocation
+                    let anchor = CGPoint(x: (point.x - frame.minX) / frame.width,
+                                         y: (point.y - frame.minY) / frame.height)
+                    next.magnifyCrop(in: bounds, by: gesture.magnification, anchor: anchor, liveAspect: liveAspect)
+                    draft = next
+                }.onEnded { _ in finish() })
+            .onChange(of: dragging || magnifying) { _, active in
+                if !active { finish() }
+            }
+            .onDisappear { finish() }
         }
     }
     private func begin() {
@@ -856,6 +876,11 @@ private struct CropStage: View {
     }
     private func finish() {
         guard initial != nil else { return }
+        // Commit only once. Gesture updates redraw the mask locally without
+        // rebuilding the editor, updating its history or rendering the image.
+        if let draft { edit = draft }
+        draft = nil
+        pinching = false
         track(false)
         withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
             initial = nil

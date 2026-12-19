@@ -187,6 +187,15 @@ struct MediaChecks {
         tuning = MediaAdjustments()
         tuning.exposure = -0.2
         let manual = pixel(tuning.render(patch), 20)
+        for level in [0.20, 0.80] {
+            let scene = CIImage(color: CIColor(red: level, green: level, blue: level)).cropped(to: bounds)
+            let auto = AutomaticCorrection.analyze(scene)!
+            let before = Int(pixel(scene, 20)[0])
+            let after = Int(pixel(auto.apply(to: scene), 20)[0])
+            print("Auto gray", before, after)
+            fflush(stdout)
+            precondition(level < 0.5 ? after >= before + 5 : after <= before - 5)
+        }
         tuning.automatic = AutomaticCorrection.analyze(patch)
         precondition(tuning.automatic != nil && pixel(tuning.render(patch), 20) != manual)
         let snapshot = try JSONEncoder().encode(tuning)

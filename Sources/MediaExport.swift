@@ -78,12 +78,14 @@ extension PhotoLook {
 }
 
 extension AutomaticCorrection {
+    private static let analysisContext = CIContext(options: [.cacheIntermediates: false])
+
     static func analyze(_ image: CIImage) -> AutomaticCorrection? {
         let filters = image.autoAdjustmentFilters(options: [
             .enhance: true, .redEye: false, .crop: false, .level: false, .features: []
         ])
         // Keep only frame-independent color corrections, never geometry or face edits.
-        let steps = filters.compactMap { filter -> Step? in
+        var steps = filters.compactMap { filter -> Step? in
             func number(_ key: String, default fallback: Double = 0) -> Double {
                 guard filter.inputKeys.contains(key) else { return fallback }
                 return (filter.value(forKey: key) as? NSNumber)?.doubleValue ?? fallback
@@ -100,6 +102,29 @@ extension AutomaticCorrection {
             default: return nil
             }
         }
+        // System suggestions may be empty or nearly neutral. Measure their
+        // result once, then finish with a bounded curve in perceptual RGB.
+        if var stats = StyleStatistics.analyze(image, context: analysisContext) {
+            // Avoid stretching an almost uniform histogram. Reject recommendations
+            // that push an already dark/bright scene further from the midtones.
+            if stats.p98 - stats.p02 > 0.08, !steps.isEmpty,
+               let suggested = StyleStatistics.analyze(AutomaticCorrection(steps: steps).apply(to: image),
+                                                       context: analysisContext),
+               abs(suggested.p50 - stats.p50) < 0.18,
+               abs(suggested.p50 - 0.5) <= abs(stats.p50 - 0.5) + 0.02 {
+                stats = suggested
+            } else {
+                steps.removeAll()
+            }
+            let middle = 0.6 * stats.p50 + 0.4 * (1 + stats.tonalRange - stats.highKey) / 2
+            // Center the S-curve at the measured midtone, otherwise contrast
+            // can cancel the exposure correction in low-key or high-key images.
+            let contrast = max(0.12, min(0.42, 0.60 - 0.52 * (stats.p98 - stats.p02))) * (1 - abs(middle - 0.5))
+            let limit = 0.96 - contrast
+            let shift = max(-limit, min(limit, (0.55 - middle) * 1.45 - contrast * (2 * middle - 1)))
+            steps.append(.adaptiveTone(shift: shift, contrast: contrast))
+            steps.append(.vibrance(0.22))
+        }
         return steps.isEmpty ? nil : AutomaticCorrection(steps: steps)
     }
 
@@ -108,6 +133,13 @@ extension AutomaticCorrection {
         var image = input
         for step in steps {
             switch step {
+            case .adaptiveTone(let shift, let contrast):
+                let curve = CIVector(x: 0, y: 1 + shift - contrast, z: 3 * contrast - shift, w: -2 * contrast)
+                image = image.applyingFilter("CILinearToSRGBToneCurve")
+                    .applyingFilter("CIColorPolynomial", parameters: [
+                        "inputRedCoefficients": curve, "inputGreenCoefficients": curve,
+                        "inputBlueCoefficients": curve])
+                    .applyingFilter("CISRGBToneCurveToLinear")
             case .vibrance(let amount):
                 image = image.applyingFilter("CIVibrance", parameters: ["inputAmount": amount])
             case .exposure(let ev):

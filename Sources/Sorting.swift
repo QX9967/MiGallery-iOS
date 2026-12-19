@@ -22,6 +22,14 @@ enum TimelineMode: String, CaseIterable {
         }
     }
 
+    func previewScale(_ scale: Double) -> Double {
+        let direction = scale >= 1 ? 1.0 : -1.0
+        let edge = scaled(by: direction > 0 ? 2 : 0.5) == self
+        let limit = edge ? 0.10 : 0.24
+        let distance = abs(scale - 1) * (edge ? 0.48 : 1)
+        return 1 + direction * limit * distance / (limit + distance)
+    }
+
     func scaled(by scale: Double) -> Self {
         switch (self, scale) {
         case (.year, 1.15...): return .month
@@ -228,6 +236,7 @@ struct PhotoLook: Codable, Equatable {
 // Retain the adjustments from one reference frame for stable video and Live Photo playback.
 struct AutomaticCorrection: Codable, Equatable {
     enum Step: Codable, Equatable {
+        case adaptiveTone(shift: Double, contrast: Double)
         case vibrance(Double)
         case curve([CGPoint])
         case lighting(highlights: Double, shadows: Double, radius: Double)
@@ -301,6 +310,23 @@ struct MediaAdjustments: Codable, Equatable {
         vertical = 0.5
     }
 
+    // Keep the source pixel under the fingers stationary as the visible rect shrinks.
+    mutating func magnifyCrop(in box: CGRect, by scale: Double, anchor: CGPoint, liveAspect: Double? = nil) {
+        let savedRatio = ratio
+        if let liveAspect { ratio = liveAspect }
+        let old = cropRect(box)
+        zoom = min(4, max(1, zoom * scale))
+        let new = cropRect(box)
+        func position(_ start: Double, _ extent: Double, _ before: Double, _ after: Double, _ point: Double) -> Double {
+            guard extent - after > 0.001 else { return 0.5 }
+            let origin = start * (extent - before) + min(1, max(0, point)) * (before - after)
+            return min(1, max(0, origin / (extent - after)))
+        }
+        horizontal = position(horizontal, box.width, old.width, new.width, anchor.x)
+        vertical = position(vertical, box.height, old.height, new.height, anchor.y)
+        ratio = savedRatio
+    }
+
     // Positive deltas pull the moving corner inward. Keep the opposite corner fixed.
     mutating func resizeCorner(in box: CGRect, left: Bool, top: Bool, dx: Double, dy: Double,
                                initial: MediaAdjustments, lockedRatio: Double? = nil) {
@@ -312,7 +338,10 @@ struct MediaAdjustments: Codable, Equatable {
         var w = min(limitX, max(box.width / 8, rect.width * (1 - dx)))
         var h = min(limitY, max(box.height / 8, rect.height * (1 - dy)))
         if lockedRatio != nil {
-            let change = abs(dx) >= abs(dy) ? dx : dy
+            // Project the drag onto the diagonal. Switching the dominant axis
+            // mid-drag used to flip the direction on a diagonal swipe.
+            let w2 = rect.width * rect.width, h2 = rect.height * rect.height
+            let change = (dx * w2 + dy * h2) / (w2 + h2)
             let factor = min(limitX / rect.width, limitY / rect.height, max(start.zoom / 4, 1 - change))
             w = rect.width * factor
             h = rect.height * factor

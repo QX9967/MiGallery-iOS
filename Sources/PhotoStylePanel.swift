@@ -11,7 +11,8 @@ struct PhotoStylePanel: View {
     let track: (Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @GestureState private var offset: CGFloat = 0
+    @State private var offset: CGFloat = 0
+    @GestureState private var sliding = false
     private let presets = PhotoLook.Preset.allCases
     private var index: Int { presets.firstIndex(of: look.preset) ?? 0 }
     private var animation: Animation? { reduced ? nil : .snappy(duration: 0.22) }
@@ -56,8 +57,10 @@ struct PhotoStylePanel: View {
     }
 
     private func choose(_ next: Int) {
-        guard presets.indices.contains(next), next != index else { return }
-        withAnimation(animation) { look = PhotoLook(preset: presets[next]) }
+        withAnimation(animation) {
+            offset = 0
+            if presets.indices.contains(next), next != index { look = PhotoLook(preset: presets[next]) }
+        }
     }
 
     private var carousel: some View {
@@ -65,11 +68,15 @@ struct PhotoStylePanel: View {
             Circle().frame(width: 5, height: 5)
             GeometryReader { g in
                 let side = min(60, g.size.width * 0.15)
-                let pitch = side + 4
+                let pitch = side + 6
+                let progress = offset / (pitch + 18)
                 ZStack {
                     ForEach(presets.indices, id: \.self) { i in
                         let distance = i - index
+                        let position = CGFloat(distance) + progress
+                        let gap = 18 * min(1, max(-1, position))
                         Button {
+                            guard !sliding else { return }
                             if distance == 0 { expanded = true } else { choose(i) }
                         } label: {
                             StyleSample(image: image, response: response, preset: presets[i])
@@ -82,29 +89,37 @@ struct PhotoStylePanel: View {
                         }
                         .accessibilityLabel(distance == 0 ? "自定义风格" : presets[i].rawValue)
                         .accessibilityHidden(abs(distance) > 2)
-                        .offset(x: CGFloat(distance) * pitch + CGFloat(distance.signum()) * 22)
+                        .offset(x: position * pitch + gap)
                     }
                     ForEach([-1, 1], id: \.self) { sign in
                         Capsule().fill(.black.opacity(0.13)).frame(width: 3, height: side * 0.64)
-                            .offset(x: CGFloat(sign) * (side / 2 + 13))
+                            .offset(x: CGFloat(sign) * (side / 2 + 12))
+                            .opacity(max(0, 1 - abs(progress) * 5)).allowsHitTesting(false)
                     }
                 }
                 .frame(width: g.size.width, height: g.size.height)
-                .offset(x: offset)
                 .mask(LinearGradient(stops: [
                     .init(color: .clear, location: 0), .init(color: .black, location: 0.12),
                     .init(color: .black, location: 0.88), .init(color: .clear, location: 1)
                 ], startPoint: .leading, endPoint: .trailing))
                 .clipped().contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 10)
-                    .updating($offset) { event, shift, _ in
-                        shift = max(-pitch, min(pitch, event.translation.width))
+                .highPriorityGesture(DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                    .updating($sliding) { _, active, _ in active = true }
+                    .onChanged { event in
+                        let dx = event.translation.width
+                        guard abs(dx) > abs(event.translation.height) else { return }
+                        let edge = dx > 0 ? index == 0 : index == presets.count - 1
+                        let travel = pitch + 18
+                        offset = edge ? min(18, max(-18, dx * 0.24)) : min(travel, max(-travel, dx))
                     }
                     .onEnded { event in
                         let dx = event.translation.width
-                        guard abs(dx) > 16, abs(dx) > abs(event.translation.height) else { return }
-                        choose(index + (dx < 0 ? 1 : -1))
+                        let advance = abs(dx) > 16 && abs(dx) > abs(event.translation.height)
+                        choose(index + (advance ? (dx < 0 ? 1 : -1) : 0))
                     })
+                .onChange(of: sliding) { _, active in
+                    if !active && offset != 0 { withAnimation(animation) { offset = 0 } }
+                }
             }.frame(height: 66)
             Button("自定义") { expanded = true }
                 .font(.subheadline).frame(minWidth: 80, minHeight: 40)

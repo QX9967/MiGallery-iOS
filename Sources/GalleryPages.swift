@@ -106,8 +106,17 @@ private struct GalleryTools: View {
             } else {
                 Section {
                     Label("在系统「照片」中恢复", systemImage: "trash")
-                    Text("iOS 不允许此应用读取“最近删除”。请打开系统「照片」，在“更多项目”或“实用工具”中找到“最近删除”，解锁后选择要恢复的照片或视频。")
+                    Text("从本应用删除的照片和视频通常会在系统「照片」的“最近删除”中保留 30 天。")
                         .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Section {
+                    Text("1. 打开系统「照片」，在“更多项目”或“实用工具”中轻点“最近删除”。")
+                    Text("2. 解锁相簿，选择照片或视频，轻点“恢复”。")
+                    Link("查看 Apple 恢复说明", destination: URL(string: "https://support.apple.com/zh-cn/124460")!)
+                } header: {
+                    Text("如何恢复")
+                } footer: {
+                    Text("iOS 未向此应用开放查看和恢复已删除照片的权限。")
                 }
             }
         }
@@ -186,6 +195,14 @@ struct ThumbnailRects: PreferenceKey {
     @ObservationIgnored var frames = [String: CGRect]()
     @ObservationIgnored var viewport = CGRect.zero
     var focus: String?
+
+    func nearest(to anchor: UnitPoint) -> String? {
+        let point = CGPoint(x: viewport.minX + viewport.width * anchor.x,
+                            y: viewport.minY + viewport.height * anchor.y)
+        func distance(_ frame: CGRect) -> CGFloat { hypot(frame.midX - point.x, frame.midY - point.y) }
+        return frames.filter { viewport.intersects($0.value) }
+            .min { distance($0.value) < distance($1.value) }?.key
+    }
 
     func visible(_ id: String) -> CGRect? {
         guard let frame = frames[id], !frame.isEmpty else { return nil }

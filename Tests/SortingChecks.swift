@@ -100,6 +100,10 @@ struct SortingChecks {
         precondition(TimelineMode.year.scaled(by: 1.2).scaled(by: 1.25) == .day)
         precondition(TimelineMode.month.scaled(by: 1.05) == .month)
         precondition(TimelineMode.flat.scaled(by: 0.8) == .flat)
+        precondition(TimelineMode.day.previewScale(1) == 1)
+        precondition((1.01...1.10).contains(TimelineMode.day.previewScale(1.8)))
+        precondition((0.90...0.99).contains(TimelineMode.year.previewScale(0.5)))
+        precondition(TimelineMode.month.previewScale(1.5) > TimelineMode.day.previewScale(1.5))
         var selection: Set<String> = ["a", "c"]
         selection.toggleGroup(["a", "b"])
         precondition(selection == ["a", "b", "c"])
@@ -116,6 +120,14 @@ struct SortingChecks {
                 precondition(rect == CGRect(x: left ? 200 : 0, y: top ? 0 : 300, width: 600, height: 300))
             }
         }
+        var pinch = MediaAdjustments()
+        pinch.magnifyCrop(in: sourceBox, by: 2, anchor: CGPoint(x: 0.25, y: 0.75))
+        precondition(pinch.cropRect(sourceBox) == CGRect(x: 100, y: 75, width: 400, height: 300))
+        pinch.magnifyCrop(in: sourceBox, by: 0.5, anchor: CGPoint(x: 0.25, y: 0.75))
+        precondition(pinch == MediaAdjustments())
+        var edge = MediaAdjustments()
+        edge.resizeCorner(in: sourceBox, left: false, top: false, dx: 0.25, dy: 0, initial: MediaAdjustments())
+        precondition(edge.cropRect(sourceBox) == CGRect(x: 0, y: 0, width: 600, height: 600))
         var fixed = MediaAdjustments()
         fixed.exposure = 0.7
         fixed.cropPreset = "1:1"

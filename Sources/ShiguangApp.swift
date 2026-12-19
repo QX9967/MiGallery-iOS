@@ -134,6 +134,10 @@ struct Gallery: View {
     @State private var selection = Set<String>()
     @EnvironmentObject private var viewer: PreviewPresenter
     @State private var thumbnails = ThumbnailLocations()
+    @State private var pinchScale: CGFloat = 1
+    @State private var pinchOrigin = UnitPoint.center
+    @GestureState private var magnifying = false
+    @State private var tapGuard = PinchTapGuard()
     @State private var memories = ThumbnailLocations()
     @State private var adding: AssetBatch?
     private var run: Run? { viewer.run }
@@ -456,16 +460,45 @@ struct Gallery: View {
                 .scrollDismissesKeyboard(.immediately)
                 .scrollIndicators(.hidden)
                 .refreshable { await library.refresh() }
-                .simultaneousGesture(MagnifyGesture().onEnded { gesture in
-                    let next = mode.scaled(by: gesture.magnification)
-                    guard next != mode else { return }
-                    withAnimation(animation) { mode = next }
-                })
+                .scaleEffect(reduced ? 1 : pinchScale, anchor: pinchOrigin)
+                .clipped()
+                .contentShape(Rectangle())
+                .simultaneousGesture(MagnifyGesture(minimumScaleDelta: 0)
+                    .updating($magnifying) { _, active, _ in active = true }
+                    .onChanged { value in
+                        tapGuard.active = true
+                        pinchOrigin = value.startAnchor
+                        pinchScale = mode.previewScale(value.magnification)
+                    }
+                    .onEnded { value in
+                        let next = mode.scaled(by: value.magnification)
+                        let focus = thumbnails.nearest(to: value.startAnchor)
+                        endPinch()
+                        if mode != next {
+                            withAnimation(animation) { mode = next }
+                            if let focus {
+                                Task { @MainActor in
+                                    await Task.yield()
+                                    if thumbnails.visible(focus) == nil {
+                                        proxy.scrollTo(focus, anchor: .center)
+                                    }
+                                }
+                            }
+                        }
+                    })
+                .onChange(of: magnifying) { _, active in
+                    if !active && tapGuard.active { endPinch() }
+                }
                 .onChange(of: filter.rawValue + String(byAddition)) { _, _ in
                     if let first = groups.first { proxy.scrollTo(first.id, anchor: .top) }
                 }
             }
         }
+    }
+
+    private func endPinch() {
+        tapGuard.finish()
+        withAnimation(reduced ? nil : .spring(duration: 0.31, bounce: 0.17)) { pinchScale = 1 }
     }
 
     private var pageTitle: String {
@@ -560,7 +593,7 @@ struct Gallery: View {
         BadgedTile(photo: photo,
                    selected: selecting ? selection.contains(photo.id) : nil, dense: mode.columns > 4)
             .modifier(TileInteraction(selecting: selecting, tap: {
-                guard motion.acceptsTap else { return }
+                guard tapGuard.acceptsTap, motion.acceptsTap else { return }
                 focused = false
                 let items = selecting ? projection.items : group.photos
                 if let index = items.firstIndex(where: { $0.id == photo.id }) {
@@ -568,7 +601,7 @@ struct Gallery: View {
                                 selection: selecting ? $selection : nil)
                 }
             }, select: {
-                guard motion.acceptsTap else { return }
+                guard tapGuard.acceptsTap, motion.acceptsTap else { return }
                 focused = false
                 if selecting { selection.toggleGroup([photo.id]); return }
                 selection = [photo.id]
@@ -589,6 +622,7 @@ struct Gallery: View {
                 if selecting {
                     let side: CGFloat = mode.columns > 4 ? 30 : 40
                     Button {
+                        guard tapGuard.acceptsTap else { return }
                         withAnimation(animation) { selection.toggleGroup([photo.id]) }
                     } label: {
                         Color.clear.frame(width: side, height: side).contentShape(Rectangle())
@@ -713,6 +747,18 @@ private struct DateScrubber: View {
                 }
                 .offset(y: travel * position)
         }.frame(width: 36)
+    }
+}
+
+// The button release can arrive after the magnification gesture has ended.
+// Share one guard across all tiles, including cells recreated by a mode change.
+private final class PinchTapGuard {
+    var active = false
+    private var deadline: TimeInterval = 0
+    var acceptsTap: Bool { !active && ProcessInfo.processInfo.systemUptime >= deadline }
+    func finish() {
+        active = false
+        deadline = ProcessInfo.processInfo.systemUptime + 0.32
     }
 }
 
