@@ -14,8 +14,17 @@ extension MediaAdjustments {
         let size = outputSize ?? CGSize(width: max(1, rect.width.rounded()), height: max(1, rect.height.rounded()))
         let transform = CGAffineTransform(scaleX: size.width / rect.width, y: size.height / rect.height)
             .translatedBy(x: -rect.minX, y: -rect.minY)
-        let cropped = image.clampedToExtent().transformed(by: transform)
+        var cropped = image.clampedToExtent().transformed(by: transform)
             .cropped(to: CGRect(origin: .zero, size: size))
+        if style != .original && strength > 0 {
+            let (r, g, b) = style.rgb
+            func gain(_ value: Double) -> CGFloat { 1 + strength * (value - 1) }
+            cropped = cropped.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: gain(r), y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: gain(g), z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: gain(b), w: 0)
+            ])
+        }
         if brightness == 0 && contrast == 1 && saturation == 1 { return cropped }
         return cropped.applyingFilter("CIColorControls", parameters: [
             kCIInputBrightnessKey: brightness, kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation

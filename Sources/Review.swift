@@ -90,6 +90,7 @@ struct Review: View {
         .alert("请检查", isPresented: Binding(get: { library.message != nil }, set: { if !$0 { library.message = nil } })) {
             Button("知道了", role: .cancel) { library.message = nil }
         } message: { Text(library.message ?? "") }
+        .edgeBack(enabled: zoom == nil && !working) { dismiss() }
         .allowsHitTesting(zoom == nil)
         .accessibilityHidden(zoom != nil)
         .overlay {

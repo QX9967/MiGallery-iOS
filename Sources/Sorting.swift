@@ -200,6 +200,8 @@ struct MediaAdjustments: Codable, Equatable {
     var zoom = 1.0
     var horizontal = 0.5
     var vertical = 0.5
+    var style = ToneStyle.original
+    var strength = 0.8
     var brightness = 0.0
     var contrast = 1.0
     var saturation = 1.0
@@ -217,5 +219,65 @@ struct MediaAdjustments: Codable, Equatable {
         return CGRect(x: extent.minX + (extent.width - width) * min(1, max(0, horizontal)),
                       y: extent.minY + (extent.height - height) * (1 - min(1, max(0, vertical))),
                       width: width, height: height)
+    }
+}
+
+enum TimelineFilter: String, CaseIterable {
+    case all = "全部照片", camera = "相机照片", unfiled = "不显示自建相册"
+
+    static func looksLikeCameraPhoto(_ filename: String) -> Bool {
+        let name = (filename.uppercased() as NSString).deletingPathExtension
+        for prefix in ["IMG_", "IMG-", "DSC_", "DSCF", "DSC", "_DSC", "PXL_", "MVIMG_", "DJI_"] where name.hasPrefix(prefix) {
+            let number = name.dropFirst(prefix.count).drop(while: { $0 == "E" })
+            return number.prefix(4).count == 4 && number.prefix(4).allSatisfy(\.isNumber)
+        }
+        return false
+    }
+}
+
+// Hit-test the entire segment between input samples, including skipped tiles.
+struct SweepSelection {
+    private(set) var last: CGPoint?
+    private(set) var visited: Set<String> = []
+    private var adding = true
+
+    mutating func begin(at point: CGPoint, frames: [String: CGRect], selected: Set<String>) -> Bool {
+        self = Self()
+        guard let first = frames.first(where: { $0.value.contains(point) }) else { return false }
+        last = point
+        adding = !selected.contains(first.key)
+        return true
+    }
+
+    mutating func move(to point: CGPoint, frames: [String: CGRect], selection: inout Set<String>) {
+        guard let start = last else { return }
+        last = point
+        for (id, rect) in frames where !visited.contains(id) {
+            var lower = 0.0, upper = 1.0
+            func crosses(_ a: Double, _ b: Double, _ minValue: Double, _ maxValue: Double) -> Bool {
+                if a == b { return a >= minValue && a <= maxValue }
+                let t1 = (minValue - a) / (b - a), t2 = (maxValue - a) / (b - a)
+                lower = max(lower, min(t1, t2))
+                upper = min(upper, max(t1, t2))
+                return lower <= upper
+            }
+            if crosses(start.x, point.x, rect.minX, rect.maxX) && crosses(start.y, point.y, rect.minY, rect.maxY) {
+                visited.insert(id)
+                if adding { selection.insert(id) } else { selection.remove(id) }
+            }
+        }
+    }
+}
+
+enum ToneStyle: String, CaseIterable, Codable {
+    case original = "原片", amber = "琥珀色", gold = "金色", cool = "冷调", rose = "玫瑰色"
+    var rgb: (Double, Double, Double) {
+        switch self {
+        case .original: return (1, 1, 1)
+        case .amber: return (1.18, 0.97, 0.70)
+        case .gold: return (1.13, 1.06, 0.76)
+        case .cool: return (0.81, 1.01, 1.19)
+        case .rose: return (1.17, 0.87, 1.03)
+        }
     }
 }

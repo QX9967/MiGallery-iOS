@@ -11,6 +11,7 @@ struct PhotoBrowser: View {
     let ids: [String]
     let selecting: Bool
     let reviewing: Bool
+    let canEdit: Bool
     @Environment(\.colorScheme) private var scheme
     @Binding var selection: Set<String>
     let close: () -> Void
@@ -29,6 +30,7 @@ struct PhotoBrowser: View {
 
     init(run: Run, selecting: Bool, selection: Binding<Set<String>>, reviewing: Bool = false, close: @escaping () -> Void) {
         ids = run.ids
+        canEdit = !run.memory
         self.selecting = selecting
         self.reviewing = reviewing
         _selection = selection
@@ -58,6 +60,7 @@ struct PhotoBrowser: View {
             .background { Color.previewCanvas.opacity(1 - fade).ignoresSafeArea() }
             .contentShape(Rectangle())
             .environment(\.colorScheme, selecting && current?.video == true ? .dark : scheme)
+            .edgeBack(enabled: !library.saving && !details && editing == nil && review == nil) { close() }
             .disabled(library.saving)
             .sheet(isPresented: $details) { if let current { PhotoDetails(photo: current) } }
             .sheet(item: $review) { Review(mark: $0) }
@@ -175,6 +178,7 @@ struct PhotoBrowser: View {
             .updating($dragging) { _, flag, _ in flag = true }
             .onChanged { value in
                 guard !changingPage else { return }
+                if value.startLocation.x <= 24 && value.translation.width > 0 && axis == nil { return }
                 if current?.video == true && value.startLocation.y > height - 84 { return }
                 let v = value.translation
                 if axis == nil { axis = PagingAxis.lock(x: v.width, y: v.height) }
@@ -229,7 +233,9 @@ struct PhotoBrowser: View {
     private var toolbar: some View {
         HStack(spacing: 0) {
             if !selecting {
-                Button { playing = false; editing = current } label: { tool("编辑", "slider.horizontal.3") }
+                if canEdit {
+                    Button { playing = false; editing = current } label: { tool("编辑", "slider.horizontal.3") }
+                }
                 if reviewing {
                     Button { library.choices.set([id], to: nil); close() } label: { tool("移出列表", "minus.circle") }
                 } else {

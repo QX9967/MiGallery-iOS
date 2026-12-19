@@ -88,6 +88,17 @@ struct MediaChecks {
         var edit = MediaAdjustments()
         edit.ratio = 1
         edit.horizontal = 1
+        let gray = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: bounds)
+        var samples = Set<[UInt8]>()
+        for style in ToneStyle.allCases {
+            var look = MediaAdjustments()
+            look.style = style
+            samples.insert(pixel(look.render(gray), 20))
+            look.strength = 0
+            precondition(pixel(look.render(gray), 20) == pixel(gray, 20))
+        }
+        precondition(samples.count == ToneStyle.allCases.count)
+        print("PASS — distinct tone styles and zero intensity")
         let cropped = edit.render(sample)
         precondition(cropped.extent.size == CGSize(width: 180, height: 180))
         precondition(pixel(cropped, 5)[0] > 220 && pixel(cropped, 35)[2] > 220)

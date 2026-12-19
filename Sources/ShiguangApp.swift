@@ -10,7 +10,7 @@ struct ShiguangApp: App {
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
-            Gallery().environmentObject(library).tint(.blue)
+            GalleryFlow().environmentObject(library).tint(.blue)
                 .task { await library.refresh() }
                 .onChange(of: phase) { _, next in
                     if next == .active { Task { await library.refresh() } }
@@ -37,6 +37,7 @@ struct Run: Identifiable {
     let id = UUID()
     let ids: [String]
     var previewIndex: Int? = nil
+    var memory = false
 }
 
 struct PhotoGroup: Identifiable {
@@ -49,11 +50,21 @@ struct PhotoGroup: Identifiable {
 struct Gallery: View {
     @EnvironmentObject private var library: Library
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var scope = Scope.all
+    var page: GalleryPage? = nil
+    let openPage: (GalleryPage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var byAddition = false
+    @State private var filter = TimelineFilter.all
+    @State private var cameraIDs: Set<String>?
+    @State private var creating = false
+    @State private var sharing = false
+    @State private var hitMap = TileHitMap()
+    @Namespace private var gridSpace
+    private var scope: Scope { if case .category(let value) = page { return value }; return .all }
+    private var albumID: String? { if case .album(let id) = page { return id }; return nil }
+    private var searching: Bool { page == .search }
     @Namespace private var tabSelection
     @State private var albums = false
-    @State private var albumID: String?
-    @State private var searching = false
     @State private var query = ""
     @State private var scenes = SceneResults()
     @State private var indexedTerm = ""
@@ -75,12 +86,27 @@ struct Gallery: View {
         }
         .animation(reduced ? nil : .easeInOut(duration: 0.18), value: selecting)
         .animation(animation, value: albums)
-        .animation(animation, value: searching)
-        .animation(animation, value: albumID)
-        .animation(animation, value: scope)
+        .animation(animation, value: filter)
+        .animation(animation, value: byAddition)
         .animation(animation, value: mode)
         .sensoryFeedback(.impact(weight: .medium), trigger: feedback)
+        .modifier(PageHeader(secondary: page != nil, covered: run != nil || selecting,
+                             searching: searching, menus: { timelineMenus }))
+        .onAppear { if searching && !selecting && run == nil { focused = true } }
+        .task(id: filter == .camera ? library.snapshot.revision : nil) {
+            guard filter == .camera else { cameraIDs = nil; return }
+            let ids = await library.snapshot.cameraIDs()
+            if !Task.isCancelled {
+                cameraIDs = ids
+                if selecting && run == nil { selection.formIntersection(ids) }
+            }
+        }
         .task(id: searchKey) { await searchImages() }
+        .edgeBack(enabled: page != nil && selecting && run == nil && !library.saving) {
+            selection.removeAll()
+            selecting = false
+            dismiss()
+        }
         .allowsHitTesting(run == nil && !library.saving)
         .accessibilityHidden(run != nil)
         .modifier(ConfirmDelete(batch: $deletion) { _ in
@@ -98,9 +124,14 @@ struct Gallery: View {
             }
         }
         .animation(animation, value: run?.id)
+        .sheet(isPresented: $creating) { CreationSheet(count: selection.count) }
+        #if os(iOS)
+        .sheet(isPresented: $sharing) { ShareSelection(photos: filtered.filter { selection.contains($0.id) }) }
+        #endif
         .sheet(item: $review) { mark in Review(mark: mark) }
         .onChange(of: library.status) { _, _ in
-            albumID = nil
+            creating = false
+            sharing = false
             deletion = nil
             selection.removeAll()
             selecting = false
@@ -136,7 +167,7 @@ struct Gallery: View {
     }
 
     private var animation: Animation? { reduced ? nil : .easeInOut(duration: 0.2) }
-    private var albumHome: Bool { albums && albumID == nil }
+    private var albumHome: Bool { albums && page == nil }
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private struct SearchKey: Equatable {
@@ -201,8 +232,17 @@ struct Gallery: View {
     }
 
     private var filtered: [Photo] {
-        let photos = albumID.map { (library.snapshot.albumPhotos[$0] ?? []).compactMap { library.snapshot.byID[$0] } }
+        var photos = albumID.map { (library.snapshot.albumPhotos[$0] ?? []).compactMap { library.snapshot.byID[$0] } }
             ?? photos(in: scope)
+        if byAddition {
+            let ids = Set(photos.map(\.id))
+            photos = library.snapshot.additionOrder.compactMap { ids.contains($0) ? library.snapshot.byID[$0] : nil }
+        }
+        switch filter {
+        case .all: break
+        case .camera: photos = photos.filter { cameraIDs?.contains($0.id) == true }
+        case .unfiled: photos = photos.filter { library.snapshot.albumNames[$0.id] == nil }
+        }
         let term = searchTerm
         guard !term.isEmpty else { return photos }
         let dateQuery = term.first?.isNumber == true || "年月日".contains(term)
@@ -220,10 +260,11 @@ struct Gallery: View {
         let calendar = Calendar(identifier: .gregorian)
         let today = PhotoDay(Date(), calendar: calendar)
         for photo in items {
-            let title = mode == .flat ? "" : photo.day?.title(mode) ?? "日期未知"
+            let date = byAddition ? photo.addedDay : photo.day
+            let title = mode == .flat ? "" : date?.title(mode) ?? "日期未知"
             if result.last?.id != title {
                 var label = title
-                if mode == .day, let date = photo.day, date.year == today.year {
+                if mode == .day, let date, date.year == today.year {
                     label = date == today ? "今天" : "\(date.month)月\(date.day)日"
                 }
                 result.append(PhotoGroup(id: title, title: label, photos: []))
@@ -238,30 +279,18 @@ struct Gallery: View {
         return result
     }
 
-    private func closeSearch() {
-        focused = false
-        query = ""
-        searching = false
-    }
-
-    private func showAlbums(_ show: Bool) {
-        closeSearch()
-        albumID = nil
-        albums = show
-    }
-
     private var gallery: some View {
         ZStack(alignment: .bottom) {
             if albumHome {
                 AlbumHome(categories: Scope.allCases.map { ($0, photos(in: $0)) },
-                          openScope: { scope = $0; showAlbums(false) },
-                          openAlbum: { albumID = $0 },
-                          openRun: { run = $0 }, review: { review = $0 })
+                          openScope: { openPage(.category($0)) },
+                          openAlbum: { openPage(.album($0)) },
+                          openRun: { run = $0 }, review: { review = $0 }, openPage: openPage)
             } else {
                 timeline
             }
             if selecting { selectionBar.transition(.move(edge: .bottom).combined(with: .opacity)) }
-            else if albumID == nil && !searching { tabs.transition(.scale(scale: 0.9).combined(with: .opacity)) }
+            else if page == nil { tabs.transition(.scale(scale: 0.9).combined(with: .opacity)) }
         }
         .background(Color.galleryCanvas.ignoresSafeArea())
         .onChange(of: library.loading) { _, loading in
@@ -275,7 +304,7 @@ struct Gallery: View {
         let items = filtered
         let groups = sections(items)
         return VStack(spacing: 0) {
-            header(items)
+            if page == nil || selecting || searching { header(items) }
             searchStatus
             if library.status == .limited {
                 HStack {
@@ -291,7 +320,9 @@ struct Gallery: View {
                             .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 25).padding(.vertical, 10)
                     }
-                    if items.isEmpty && !(searching && scenes.running) {
+                    if filter == .camera && cameraIDs == nil {
+                        ProgressView("正在筛选相机照片").padding(.top, 60)
+                    } else if items.isEmpty && !(searching && scenes.running) {
                         EmptyState(icon: "photo.on.rectangle", title: searching ? "没有匹配的照片" : "暂无照片",
                                    detail: searching ? "试试海、猫、日落、日期或收藏。" : "切换分类或下拉刷新图库。")
                             .padding(.top, 60)
@@ -306,6 +337,17 @@ struct Gallery: View {
                             }
                         }
                     }
+                    .coordinateSpace(name: gridSpace)
+                    .onPreferenceChange(TileFrames.self) { frames in
+                        hitMap.frames = frames
+                    }
+                    #if os(iOS)
+                    .background {
+                        if selecting && run == nil {
+                            SweepHost(hitMap: hitMap, selection: $selection, reserveEdge: page != nil)
+                        }
+                    }
+                    #endif
                     if !items.isEmpty {
                         Text("\(items.count) 项").font(.footnote).foregroundStyle(.secondary).padding().padding(.bottom, 80)
                     }
@@ -325,7 +367,7 @@ struct Gallery: View {
                     guard next != mode else { return }
                     withAnimation(animation) { mode = next }
                 })
-                .onChange(of: scope) { _, _ in
+                .onChange(of: filter.rawValue + String(byAddition)) { _, _ in
                     if let first = groups.first { proxy.scrollTo(first.id, anchor: .top) }
                 }
             }
@@ -337,7 +379,8 @@ struct Gallery: View {
         if let albumID {
             return library.snapshot.visibleAlbums.first { $0.localIdentifier == albumID }?.localizedTitle ?? "相册"
         }
-        return scope == .all ? "照片" : scope.rawValue
+        if page != nil { return scope.rawValue }
+        return filter == .camera ? "相机照片" : "照片"
     }
 
     private func header(_ items: [Photo]) -> some View {
@@ -359,44 +402,43 @@ struct Gallery: View {
                             .accessibilityLabel("清空搜索")
                     }
                 }.padding(.horizontal, 12).frame(height: 40).background(.secondary.opacity(0.1), in: Capsule())
-                Button("取消", action: closeSearch)
+                Button("取消") { dismiss() }
             } else {
-                if albumID != nil {
-                    Button { showAlbums(true) } label: {
-                        Image(systemName: "chevron.left").frame(width: 44, height: 44)
-                    }.accessibilityLabel("返回影集")
-                }
                 Spacer()
-                if library.loading { ProgressView().controlSize(.small) }
-                Menu {
-                    if albumID == nil {
-                        ForEach(Scope.allCases, id: \.self) { category in
-                            Button { scope = category } label: {
-                                Label(category.rawValue, systemImage: scope == category ? "checkmark" : category.icon)
-                            }
-                        }
-                        Divider()
-                    }
-                    ForEach(TimelineMode.allCases, id: \.self) { option in
-                        Button { withAnimation(animation) { mode = option } } label: {
-                            Label(option.rawValue, systemImage: mode == option ? "checkmark" : "square.grid.3x3")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize().accessibilityLabel("筛选与视图")
-                Menu {
-                    Button { run = Run(ids: items.map(\.id)) } label: { Label("开始筛图", systemImage: "rectangle.stack") }
-                        .disabled(items.isEmpty)
-                    Button { selecting = true } label: { Label("多选", systemImage: "checkmark.circle") }
-                        .disabled(items.isEmpty)
-                    Divider()
-                    Button("待归类") { review = .collect }
-                } label: { MoreIcon() }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize().accessibilityLabel("更多")
+                timelineMenus
             }
         }
         .buttonStyle(.plain).foregroundStyle(.primary).font(.system(size: 19))
         .padding(.horizontal, 12).frame(height: 48)
+    }
+
+    @ViewBuilder private var timelineMenus: some View {
+        if library.loading { ProgressView().controlSize(.small) }
+        Menu {
+            Picker("排序", selection: $byAddition) {
+                Text("按拍摄时间排序").tag(false)
+                if #available(iOS 26, macOS 26, *) { Text("按添加时间排序").tag(true) }
+            }.pickerStyle(.inline)
+            if #unavailable(iOS 26, macOS 26) {
+                Button("按添加时间排序（需 iOS 26）") {}.disabled(true)
+            }
+            Divider()
+            Menu("视图") {
+                Picker("视图", selection: $mode) {
+                    ForEach(TimelineMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.inline)
+            }
+            if page == nil {
+                Menu("筛选") {
+                    Picker("筛选", selection: $filter) {
+                        ForEach(TimelineFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.inline)
+                }
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+        }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize().accessibilityLabel("排序、视图和筛选")
+        GalleryMore(open: openPage)
     }
 
     private func groupHeader(_ group: PhotoGroup) -> some View {
@@ -441,6 +483,13 @@ struct Gallery: View {
                 feedback += 1
                 selecting = true
             }))
+            .background {
+                if selecting {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: TileFrames.self, value: [photo.id: geometry.frame(in: .named(gridSpace))])
+                    }
+                }
+            }
             .accessibilityLabel(photo.date + " " + (library.choices[photo.id]?.rawValue ?? "未筛"))
             .accessibilityAddTraits(selection.contains(photo.id) ? [.isButton, .isSelected] : .isButton)
             .overlay(alignment: .bottomTrailing) {
@@ -458,28 +507,22 @@ struct Gallery: View {
 
     private var selectionBar: some View {
         HStack(spacing: 0) {
-            action("保留", icon: "checkmark.circle") { batch(.keep) }
-            action("筛图", icon: "rectangle.stack") {
-                let ids = filtered.filter { selection.contains($0.id) }.map(\.id)
-                guard !ids.isEmpty else { return }
-                selection.removeAll()
-                selecting = false
-                run = Run(ids: ids)
-            }
-            action("添加到", icon: "plus.circle") { batch(.collect) }
+            action("分享", icon: "square.and.arrow.up") { sharing = true }
+            action("创作", icon: "wand.and.stars") { creating = true }
+            action("添加到", icon: "plus.circle") { addToAlbum() }
             action("删除", icon: "trash") { deletion = Deletion(Array(selection)) }
         }
         .disabled(selection.isEmpty).padding(.horizontal, 6)
         .floatingSurface().padding(.horizontal, 24).padding(.bottom, 3)
     }
 
-    private func batch(_ mark: Mark) {
+    private func addToAlbum() {
         let valid = selection.filter { library.snapshot.byID[$0] != nil }
         guard !valid.isEmpty else { return }
-        library.choices.set(Array(valid), to: mark)
+        library.choices.set(Array(valid), to: .collect)
         selecting = false
         selection.removeAll()
-        if mark != .keep { review = mark }
+        review = .collect
     }
 
     private func action(_ title: String, icon: String, perform: @escaping () -> Void) -> some View {
@@ -497,7 +540,7 @@ struct Gallery: View {
                 ForEach([false, true], id: \.self) { isAlbum in
                     let selected = isAlbum == albums
                     action(isAlbum ? "影集" : "照片", icon: isAlbum ? "sparkles.rectangle.stack" : "photo.fill") {
-                        withAnimation(animation) { showAlbums(isAlbum) }
+                        withAnimation(animation) { albums = isAlbum }
                     }
                     .background {
                         if selected {
@@ -509,10 +552,7 @@ struct Gallery: View {
                 }
             }.padding(2).frame(width: 174).floatingSurface()
             Button {
-                showAlbums(false)
-                scope = .all
-                searching = true
-                focused = true
+                openPage(.search)
             } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 22, weight: .medium))
                     .frame(width: 58, height: 58).contentShape(Circle())
@@ -628,5 +668,26 @@ private struct ThumbnailPressStyle: ButtonStyle {
                 handledHold = true
                 select()
             }
+    }
+}
+
+private struct PageHeader<Menus: View>: ViewModifier {
+    let secondary: Bool
+    let covered: Bool
+    let searching: Bool
+    @ViewBuilder var menus: () -> Menus
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(secondary && !covered ? .visible : .hidden, for: .navigationBar)
+            .toolbar {
+                if secondary && !covered && !searching {
+                    ToolbarItemGroup(placement: .topBarTrailing) { menus() }
+                }
+            }
+        #else
+        content
+        #endif
     }
 }

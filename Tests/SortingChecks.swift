@@ -53,6 +53,26 @@ struct SortingChecks {
         edit.horizontal = 1
         edit.vertical = 0
         precondition(edit.cropRect(rect) == CGRect(x: 510, y: 320, width: 300, height: 300))
+        let frames = Dictionary(uniqueKeysWithValues: (0..<12).map { i in
+            (String(i), CGRect(x: (i % 4) * 100, y: (i / 4) * 100, width: 98, height: 98))
+        })
+        var sweep = SweepSelection()
+        var checked: Set<String> = ["8"]
+        precondition(!sweep.begin(at: CGPoint(x: 99, y: 10), frames: frames, selected: checked))
+        precondition(sweep.begin(at: CGPoint(x: 30, y: 30), frames: frames, selected: checked))
+        sweep.move(to: CGPoint(x: 387, y: 50), frames: frames, selection: &checked)
+        precondition(checked == ["0","1","2","3","8"])
+        sweep.move(to: CGPoint(x: 374, y: 155), frames: frames, selection: &checked)
+        sweep.move(to: CGPoint(x: 10, y: 155), frames: frames, selection: &checked)
+        sweep.move(to: CGPoint(x: 380, y: 155), frames: frames, selection: &checked)
+        precondition(checked == Set((0..<9).map(String.init)))
+        precondition(sweep.begin(at: CGPoint(x: 370, y: 150), frames: frames, selected: checked))
+        sweep.move(to: CGPoint(x: 1, y: 170), frames: frames, selection: &checked)
+        precondition(checked == ["0","1","2","3","8"])
+        precondition(TimelineFilter.looksLikeCameraPhoto("img_8132.HEIC"))
+        precondition(TimelineFilter.looksLikeCameraPhoto("DSC_8429.JPG"))
+        precondition(!TimelineFilter.looksLikeCameraPhoto("Screenshot 2026-12.png"))
+        print("PASS — fast sweep, multi-row, reversal, deselect and camera filenames")
         print("PASS — axis lock, migration, deletion, crop")
         var state = Decisions()
         state.set(["a","b"], to: .collect)

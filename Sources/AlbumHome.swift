@@ -9,6 +9,7 @@ struct AlbumHome: View {
     let openAlbum: (String) -> Void
     let openRun: (Run) -> Void
     let review: (Mark) -> Void
+    let openPage: (GalleryPage) -> Void
 
     @State private var expanded = false
     @State private var listMode = false
@@ -22,12 +23,7 @@ struct AlbumHome: View {
         VStack(spacing: 0) {
             HStack {
                 Spacer()
-                Menu {
-                    Button("未筛") { openScope(.unseen) }
-                    Button("待归类") { review(.collect) }
-                    Button("刷新") { Task { await library.refresh() } }
-                } label: { MoreIcon() }
-                    .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize().foregroundStyle(.primary).accessibilityLabel("更多")
+                GalleryMore(open: openPage)
             }.padding(.horizontal, 12).frame(height: 48)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -84,7 +80,7 @@ struct AlbumHome: View {
 
     private func banner(memories: [Photo]) -> some View {
         let items = memories.isEmpty ? Array(library.snapshot.photos.prefix(12)) : memories
-        return Button { openRun(Run(ids: items.map(\.id), previewIndex: 0)) } label: {
+        return Button { openRun(Run(ids: items.map(\.id), previewIndex: 0, memory: true)) } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("那年今日").font(.system(size: 17, weight: .medium))

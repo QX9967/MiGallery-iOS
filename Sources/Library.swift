@@ -7,6 +7,8 @@ struct Photo: Identifiable {
     let day: PhotoDay?
     let screenshot: Bool
     let favorite: Bool
+    var addedDay: PhotoDay?
+    var addedDate: Date?
     var live: Bool { asset.mediaSubtypes.contains(.photoLive) }
     var video: Bool { asset.mediaType == .video }
     var duration: String {
@@ -22,10 +24,31 @@ struct Snapshot {
     let revision = UUID()
     var photos: [Photo] = []
     var byID: [String: Photo] = [:]
+    var additionOrder: [String] = []
     var albums: [PHAssetCollection] = []
     var visibleAlbums: [PHAssetCollection] = []
     var albumNames: [String: String] = [:]
     var albumPhotos: [String: [String]] = [:]
+
+    func cameraIDs() async -> Set<String> {
+        let task = Task.detached(priority: .userInitiated) {
+            var ids = Set<String>()
+            for photo in photos where !photo.video && !photo.screenshot {
+                guard !Task.isCancelled else { break }
+                if photo.live || !photo.asset.mediaSubtypes.intersection([.photoPanorama, .photoDepthEffect, .photoHDR]).isEmpty {
+                    ids.insert(photo.id)
+                    continue
+                }
+                let name: String? = autoreleasepool {
+                    if #available(iOS 27, macOS 27, *) { return photo.asset.extendedMetadata.originalFilename }
+                    return PHAssetResource.assetResources(for: photo.asset).first { $0.type == .photo }?.originalFilename
+                }
+                if name.map(TimelineFilter.looksLikeCameraPhoto) == true { ids.insert(photo.id) }
+            }
+            return ids
+        }
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
 
     static func read() -> Self {
         var result = Snapshot()
@@ -38,12 +61,21 @@ struct Snapshot {
         let calendar = Calendar(identifier: .gregorian)
         assets.enumerateObjects { a, _, stop in
             if Task.isCancelled { stop.pointee = true; return }
-            let item = Photo(asset: a, id: a.localIdentifier,
+            var item = Photo(asset: a, id: a.localIdentifier,
                              day: a.creationDate.map { PhotoDay($0, calendar: calendar) },
                              screenshot: a.mediaSubtypes.contains(.photoScreenshot) || a.mediaSubtypes.contains(.videoScreenRecording),
                              favorite: a.isFavorite)
+            if #available(iOS 26, macOS 26, *) {
+                item.addedDate = a.addedDate
+                item.addedDay = item.addedDate.map { PhotoDay($0, calendar: calendar) }
+            }
             result.photos.append(item)
             result.byID[item.id] = item
+        }
+        if #available(iOS 26, macOS 26, *) {
+            result.additionOrder = result.photos.sorted {
+                ($0.addedDate ?? .distantPast) > ($1.addedDate ?? .distantPast)
+            }.map(\.id)
         }
         let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
         albums.enumerateObjects { album, _, stop in
@@ -56,7 +88,7 @@ struct Snapshot {
                 let id = asset.localIdentifier
                 guard result.byID[id] != nil else { return }
                 ids.append(id)
-                if result.albumNames[id] == nil { result.albumNames[id] = album.localizedTitle }
+                if result.albumNames[id] == nil { result.albumNames[id] = album.localizedTitle ?? "未命名相册" }
             }
             if !ids.isEmpty {
                 result.visibleAlbums.append(album)

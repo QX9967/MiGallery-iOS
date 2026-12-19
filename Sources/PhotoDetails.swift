@@ -138,6 +138,7 @@ struct PhotoDetails: View {
             metadata = await MediaMetadata.read(photo)
             loading = false
         }
+        .edgeBack { dismiss() }
         .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
     }
 }

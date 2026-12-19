@@ -166,8 +166,9 @@ struct Deck: View {
                     .offset(x: reduced ? 0 : offset.width * 0.38, y: reduced ? 0 : offset.height * 0.38)
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 14).updating($offset) { value, state, _ in
-                        state = value.translation
+                        if value.startLocation.x > 24 || value.translation.width <= 0 { state = value.translation }
                     }.onEnded { value in
+                        if value.startLocation.x <= 24 && value.translation.width > 0 { return }
                         if let m = SortAction.gesture(x: value.translation.width, y: value.translation.height) { decide(m) }
                     })
                 HStack {
@@ -190,6 +191,7 @@ struct Deck: View {
                 Spacer()
             }
         }.padding(.vertical, 12).frame(maxWidth: .infinity, maxHeight: .infinity).background(.background, ignoresSafeAreaEdges: .all)
+            .edgeBack(enabled: !library.saving, action: dismiss)
             .modifier(ConfirmDelete(batch: $deletion) { ids in
                 if let id = ids.first { session.removed(id); readyID = nil }
             })

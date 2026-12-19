@@ -4,13 +4,33 @@ import AVFoundation
 import CoreImage
 
 private enum EditPanel: String, CaseIterable {
-    case adjust = "调整", crop = "裁剪", movie = "视频", live = "实况"
+    case style = "风格", adjust = "调整", crop = "裁剪", movie = "视频", live = "实况"
     var icon: String {
         switch self {
+        case .style: return "camera.filters"
         case .adjust: return "slider.horizontal.3"
         case .crop: return "crop"
         case .movie: return "film"
         case .live: return "livephoto"
+        }
+    }
+}
+
+private struct StyleSample: View {
+    let image: CIImage?
+    let style: ToneStyle
+    @State private var thumbnail: CGImage?
+    var body: some View {
+        Color.gray.opacity(0.16).overlay {
+            if let thumbnail { Image(decorative: thumbnail, scale: 1).resizable().scaledToFill() }
+        }.clipped().task(id: image) {
+            guard let image else { return }
+            var value = MediaAdjustments()
+            value.style = style
+            value.ratio = 1
+            let adjusted = value.render(image, outputSize: CGSize(width: 150, height: 150))
+            let cg = await Task.detached { EditSource.context.createCGImage(adjusted, from: adjusted.extent) }.value
+            if !Task.isCancelled { thumbnail = cg }
         }
     }
 }
@@ -35,7 +55,7 @@ struct MediaEditor: View {
     @State private var beforeMute = 1.0
 
     private var panels: [EditPanel] {
-        [.adjust, .crop] + (photo.live ? [.live] : photo.video ? [.movie] : [])
+        [.style, .adjust, .crop] + (photo.live ? [.live] : photo.video ? [.movie] : [])
     }
 
     var body: some View {
@@ -71,6 +91,7 @@ struct MediaEditor: View {
         .preferredColorScheme(.dark)
         .disabled(saving)
         .interactiveDismissDisabled(saving)
+        .edgeBack(enabled: !saving) { stop(); dismiss() }
         .overlay {
             if saving {
                 ZStack {
@@ -179,6 +200,25 @@ struct MediaEditor: View {
             ScrollView {
                 VStack(spacing: 4) {
                     switch panel {
+                    case .style:
+                        HStack(spacing: 4) {
+                            ForEach(ToneStyle.allCases, id: \.self) { style in
+                                Button {
+                                    edit.style = style
+                                    if style == .original { edit.strength = 0.8 }
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        StyleSample(image: frame, style: style)
+                                            .frame(height: 65).clipShape(RoundedRectangle(cornerRadius: 9))
+                                            .overlay(RoundedRectangle(cornerRadius: 9)
+                                                .strokeBorder(edit.style == style ? Color.blue : .clear, lineWidth: 2))
+                                        Text(style.rawValue).lineLimit(1).minimumScaleFactor(0.7).font(.caption)
+                                    }.frame(maxWidth: .infinity)
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        slider("强度", $edit.strength, 0...1).disabled(edit.style == .original)
+                        note("本地调色预设，效果与苹果摄影风格有差异。")
                     case .adjust:
                         slider("亮度", $edit.brightness, -0.5...0.5)
                         slider("对比度", $edit.contrast, 0.5...1.5)

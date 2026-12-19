@@ -59,6 +59,12 @@ actor ImageSearch {
         }
     }
 
+    func clearCache() throws {
+        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        cache.removeAll()
+        dirty = false
+    }
+
     private func save() {
         guard dirty else { return }
         do {
