@@ -4,6 +4,7 @@ import CoreImage
 
 struct PhotoStylePanel: View {
     let image: CIImage?
+    let response: StyleResponse?
     @Binding var look: PhotoLook
     @Binding var expanded: Bool
     let small: Bool
@@ -71,7 +72,7 @@ struct PhotoStylePanel: View {
                         Button {
                             if distance == 0 { expanded = true } else { choose(i) }
                         } label: {
-                            StyleSample(image: image, preset: presets[i])
+                            StyleSample(image: image, response: response, preset: presets[i])
                                 .opacity(distance == 0 ? 0 : 1)
                                 .frame(width: side, height: side)
                                 .overlay {

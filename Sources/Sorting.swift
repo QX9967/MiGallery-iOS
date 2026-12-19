@@ -237,7 +237,13 @@ struct AutomaticCorrection: Codable, Equatable {
     var intensity = 1.0
 }
 
+// Fixed for the editing session so video and Live Photos cannot flicker between frames.
+struct StyleResponse: Codable, Equatable {
+    let lighten, darken, contrast: Double
+}
+
 struct MediaAdjustments: Codable, Equatable {
+    var styleResponse: StyleResponse?
     var turns = 0
     var mirrored = false
     var rotation = 0.0

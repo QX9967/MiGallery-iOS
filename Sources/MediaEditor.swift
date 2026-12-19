@@ -24,6 +24,7 @@ struct MediaEditor: View {
     @State private var sampleTime: Double?
     @State private var scrubbing = false
     @State private var frame: CIImage?
+    @State private var styleResponse: StyleResponse?
     @State private var preview: CGImage?
     @State private var original: CGImage?
     @State private var player: AVPlayer?
@@ -79,6 +80,7 @@ struct MediaEditor: View {
     private var videoCopy: Bool { history.value.videoCopy || (photo.live && (edit.start > 0 || edit.end != nil)) }
     private var previewEdit: MediaAdjustments {
         var value = edit
+        if !value.look.isNeutral { value.styleResponse = styleResponse }
         if photo.live, !videoCopy, let still = source?.still {
             value.ratio = still.extent.width / still.extent.height
         }
@@ -300,7 +302,7 @@ struct MediaEditor: View {
                 case .crop, .format: CropTools(edit: binding, live: photo.live && !videoCopy, track: track, screenRatio: screenRatio)
                 case .adjust: TuningPanel(edit: binding, track: track, enhance: enhance)
                 case .looks:
-                    PhotoStylePanel(image: frame, look: binding.look, expanded: $customizingLook,
+                    PhotoStylePanel(image: frame, response: styleResponse, look: binding.look, expanded: $customizingLook,
                                     small: compact || screenRatio > 0.53, track: track)
                 case .mark:
                     MarkTray(tool: $tool, ink: $ink, width: $width) { item in
@@ -638,6 +640,11 @@ struct MediaEditor: View {
             try Task.checkCancellation()
             let first = try await input.frame(at: photo.video ? 0 : nil, small: true)
             try Task.checkCancellation()
+            let response = await Task.detached(priority: .userInitiated) {
+                StyleStatistics.analyze(first, context: EditSource.context)?.response
+            }.value
+            try Task.checkCancellation()
+            styleResponse = response
             frame = first
             position = min(input.duration, max(0, input.photoTime))
             if let asset = input.movie {

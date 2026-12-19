@@ -21,7 +21,8 @@ private extension CIImage {
 
 extension PhotoLook {
     // Core Image does not expose the Photos app's photographic style recipes.
-    private var recipe: (red: Double, green: Double, blue: Double, contrast: Double, chroma: Double) {
+    typealias Recipe = (red: Double, green: Double, blue: Double, contrast: Double, chroma: Double)
+    var recipe: Recipe {
         switch preset {
         case .coolRose:    return ( 0.08, -0.10,  0.21,  0.10, -0.04)
         case .neutral:     return (-0.04, -0.02,  0.00, -0.12, -0.17)
@@ -41,17 +42,24 @@ extension PhotoLook {
         }
     }
 
-    func apply(to input: CIImage) -> CIImage {
+    func apply(to input: CIImage, response: StyleResponse?, recipe override: Recipe? = nil) -> CIImage {
         guard !isNeutral else { return input }
-        let base = recipe
+        let base = override ?? recipe
+        // Attenuate the common luminance shift, keeping the differences between
+        // the three channel biases intact so the cast does not change hue.
+        let common = (base.red + base.green + base.blue) / 3
+        let shift = common + Double(tone) * 0.0065
+        let strength = shift > 0 ? response?.lighten : response?.darken
+        let offset = shift * (strength ?? 1) - common
+        let contrast = preset.monochrome ? 0.45 * Double(color) / 100 : base.contrast
+        let b = contrast > 0 ? contrast * (response?.contrast ?? 1) : contrast
         let chroma = Double(color) / 100
         let saturation = 1 + base.chroma + chroma * (chroma < 0 ? 1 + base.chroma : 0.72)
         // Work in perceptual RGB. The curve x + x(1-x)(a + b(2x-1)) anchors
         // black and white. Limit its slope so extreme settings stay monotonic.
         func curve(_ bias: Double) -> CIVector {
-            let b = preset.monochrome ? 0.45 * chroma : base.contrast
             let limit = 0.98 - max(0, b)
-            let a = min(limit, max(-limit, bias + Double(tone) * 0.0065))
+            let a = min(limit, max(-limit, bias + offset))
             return CIVector(x: 0, y: 1 + a - b, z: 3 * b - a, w: -2 * b)
         }
         var image = input
@@ -224,7 +232,7 @@ extension MediaAdjustments {
             image = image.applyingFilter("CIVignette", parameters: [
                 "inputIntensity": vignette * (vignette > 0 ? 1.5 : 0.6), "inputRadius": 1])
         }
-        image = look.apply(to: image.cropped(to: input.extent))
+        image = look.apply(to: image.cropped(to: input.extent), response: styleResponse)
         guard !marks.isEmpty else { return image }
         return EditorMark.composite(marks, on: image, size: size)
     }
@@ -483,7 +491,7 @@ final class EditSource {
         }
         let output = PHContentEditingOutput(contentEditingInput: input)
         output.adjustmentData = PHAdjustmentData(formatIdentifier: "app.shiguang.mediaedit",
-                                                  formatVersion: "3", data: try JSONEncoder().encode(edit))
+                                                  formatVersion: "4", data: try JSONEncoder().encode(edit))
         if photo.live {
             try await saveLive(edit, output)
         } else if let project {

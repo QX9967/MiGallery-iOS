@@ -79,7 +79,36 @@ struct MediaChecks {
         return maxLevel
     }
 
+    static func styleChecks() throws {
+        precondition(StyleStatistics(rgba: [0, 0, 0, 0]) == nil)
+        let gray = StyleStatistics(rgba: [128, 128, 128, 255, 0, 0, 0, 0])!
+        precondition(gray.p50 == 0.501953125 && abs(gray.blackPoint - 0.229662782885148) < 1e-12)
+        let ramp = (0...255).flatMap { i -> [UInt8] in [UInt8(i), UInt8(i), UInt8(i), 255] }
+        let stats = StyleStatistics(rgba: ramp)!
+        precondition(stats.p50 == 0.5 && stats.whitePoint == 1 && stats.response.contrast < 0.6)
+        precondition(StyleStatistics(rgba: [255, 0, 0, 255]) == StyleStatistics(rgba: [85, 85, 85, 255]))
+        let weighted = StyleStatistics(rgba: [0, 0, 0, 85, 192, 192, 192, 255])!
+        precondition(weighted.p25 == 1.0 / 256 && weighted.p50 > 0.75)
+        for level in [0.14, 0.87] {
+            let image = CIImage(color: CIColor(red: level, green: level, blue: level)).cropped(to: bounds)
+            let response = StyleStatistics.analyze(image, context: context)!.response
+            var edit = MediaAdjustments()
+            edit.look = PhotoLook(tone: level < 0.5 ? -100 : 100)
+            let unprotected = pixel(edit.render(image), 20)[0]
+            edit.styleResponse = response
+            let saved = try JSONDecoder().decode(MediaAdjustments.self, from: JSONEncoder().encode(edit))
+            let protected = pixel(saved.render(image), 20)[0]
+            let original = pixel(image, 20)[0]
+            if level < 0.5 { precondition(unprotected < protected && protected < original) }
+            else { precondition(original < protected && protected < unprotected) }
+            edit.look.intensity = 0
+            precondition(pixel(edit.render(image), 20)[0] == original)
+        }
+        print("PASS — tone statistics, alpha weighting, highlight and shadow protection, response coding")
+    }
+
     static func main() async throws {
+        try styleChecks()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -121,6 +150,7 @@ struct MediaChecks {
         let vivid = pixel(styled.render(patch), 20)
         precondition(vivid[0] > pixel(patch, 20)[0] && vivid[2] < pixel(patch, 20)[2])
         styled.look = PhotoLook(preset: .roseGold, tone: -30, color: 26, intensity: 65)
+        styled.styleResponse = StyleStatistics(rgba: [0, 0, 0, 255, 255, 255, 255, 255])!.response
         styled.ratio = 1
         styled.brilliance = 0.4
         styled.blackPoint = 0.2
@@ -205,6 +235,7 @@ struct MediaChecks {
         print("PASS — MOV trim, dimensions and crop position")
         var monochrome = MediaAdjustments()
         monochrome.look = PhotoLook(preset: .contrastMono)
+        monochrome.styleResponse = StyleStatistics.analyze(sample, context: context)?.response
         monochrome.brilliance = 0.4
         let monoURL = folder.appendingPathComponent("mono.mov")
         try await monochrome.exportMovie(clip, duration: 1, to: monoURL)

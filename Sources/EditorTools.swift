@@ -317,6 +317,7 @@ struct CropTools: View {
 
 struct StyleSample: View {
     let image: CIImage?
+    let response: StyleResponse?
     let preset: PhotoLook.Preset
     @State private var thumbnail: CGImage?
     var body: some View {
@@ -326,6 +327,7 @@ struct StyleSample: View {
             guard let image else { return }
             var value = MediaAdjustments()
             value.look = PhotoLook(preset: preset)
+            value.styleResponse = response
             value.ratio = 1
             let adjusted = value.render(image, outputSize: CGSize(width: 150, height: 150))
             let cg = await Task.detached { EditSource.context.createCGImage(adjusted, from: adjusted.extent) }.value
