@@ -118,10 +118,9 @@ struct MediaEditor: View {
             .alert("编辑未完成", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
                 Button("知道了", role: .cancel) {}
             } message: { Text(problem ?? "") }
-            .alert("保存本次编辑？", isPresented: $discard) {
-                Button(videoCopy ? "存为视频" : "保存", action: save).disabled(!canSave)
-                Button("放弃更改", role: .destructive) { dismiss() }
-                Button("继续编辑", role: .cancel) {}
+            .alert("确定放弃当前修改吗？", isPresented: $discard) {
+                Button("取消", role: .cancel) {}
+                Button("放弃", role: .destructive) { dismiss() }
             }
             .alert("添加文字", isPresented: $askingText) {
                 TextField("输入文字", text: $entry)

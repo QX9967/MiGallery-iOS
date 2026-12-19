@@ -358,7 +358,10 @@ struct PhotoBrowser: View {
             if !selecting {
                 Button { sharing = true } label: { tool("发送", "square.and.arrow.up") }
                 if canEdit {
-                    Button { pauseMedia(); editing = current } label: { tool("编辑", "scissors") }
+                    Button { pauseMedia(); editing = current } label: {
+                        let video = current?.video == true
+                        tool(video ? "剪辑" : "编辑", video ? "scissors" : "slider.horizontal.3")
+                    }
                 }
             }
             Button {
