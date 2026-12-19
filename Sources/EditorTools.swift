@@ -3,19 +3,16 @@ import SwiftUI
 import CoreImage
 
 enum EditPanel: String, CaseIterable {
-    case live = "动态照片", smart = "AI修图", crop = "裁切", adjust = "调节", style = "滤镜"
-    case watermark = "水印", mark = "标记", beauty = "美颜"
+    case live = "动态照片", crop = "裁切", adjust = "调节", style = "滤镜"
+    case mark = "标记"
     case movie = "剪辑", music = "音乐", text = "文字", format = "画幅"
 
     var icon: String {
         switch self {
-        case .smart: return "photo.badge.plus"
         case .crop: return "crop"
         case .adjust: return "slider.horizontal.3"
         case .style: return "camera.filters"
-        case .watermark: return "rectangle.bottomthird.inset.filled"
         case .mark: return "pencil.and.scribble"
-        case .beauty: return "face.smiling"
         case .movie: return "scissors"
         case .live: return "livephoto"
         case .music: return "music.note"
@@ -33,7 +30,7 @@ struct ToolStrip: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var tabs: [EditPanel] {
         if video { return [.movie, .music, .text, .format, .adjust, .style] }
-        return (live ? [.live] : []) + [.smart, .crop, .adjust, .style, .watermark, .mark, .beauty]
+        return (live ? [.live] : []) + [.crop, .adjust, .style, .mark]
     }
 
     var body: some View {
@@ -59,7 +56,7 @@ struct ToolStrip: View {
             .onChange(of: panel) { _, value in
                 withAnimation(reduced ? nil : .snappy(duration: 0.24)) { proxy.scrollTo(value, anchor: .center) }
             }
-        }.frame(height: 61)
+        }.frame(maxWidth: video || live ? .infinity : 300).frame(height: 61)
     }
 }
 
@@ -204,8 +201,8 @@ struct CropTools: View {
     @Binding var edit: MediaAdjustments
     let live: Bool
     let track: (Bool) -> Void
-    let straighten: () -> Void
-    @State private var tool = 1
+    let screenRatio: CGFloat
+    @State private var tool = 0
     private let labels = ["画幅", "旋转", "水平", "垂直", "缩放"]
     private let symbols = ["aspectratio", "rotate.3d", "rectangle.compress.vertical", "rectangle.compress.vertical", "plus.magnifyingglass"]
 
@@ -216,18 +213,23 @@ struct CropTools: View {
                     Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right").frame(width: 44, height: 44)
                 }.accessibilityLabel("水平翻转")
                 Spacer()
-                Button(action: straighten) {
-                    Label("智能", systemImage: "viewfinder").font(.system(size: 13))
-                        .padding(.horizontal, 9).padding(.vertical, 5)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.gray)).frame(minHeight: 44)
-                }.foregroundStyle(.secondary)
+                Button("还原") { edit.resetCrop() }
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(.orange)
+                    .frame(minWidth: 60, minHeight: 44).accessibilityLabel("还原裁切")
                 Spacer()
                 Button {
                     var next = edit
                     next.turns = (next.turns + 1) % 4
                     swap(&next.horizontal, &next.vertical)
                     next.vertical = 1 - next.vertical
-                    if next.ratio > 0 && !live { next.ratio = 1 / next.ratio }
+                    if next.ratio > 0 && !live {
+                        next.ratio = 1 / next.ratio
+                        if next.cropPreset == "全屏" { next.cropPreset = "横向全屏" }
+                        else if next.cropPreset == "横向全屏" { next.cropPreset = "全屏" }
+                        else if next.cropPreset.contains(":") {
+                            next.cropPreset = next.cropPreset.split(separator: ":").reversed().joined(separator: ":")
+                        }
+                    }
                     edit = next
                 } label: { Image(systemName: "rotate.left").frame(width: 44, height: 44) }
                     .accessibilityLabel("向左旋转九十度")
@@ -257,11 +259,27 @@ struct CropTools: View {
         } else {
             ScrollView(.horizontal) {
                 HStack {
-                    ForEach(["原比例", "1:1", "4:3", "3:4", "4:5", "16:9", "9:16"], id: \.self) { label in
-                        let parts = label.split(separator: ":").compactMap { Double($0) }
-                        let ratio = parts.count == 2 ? parts[0] / parts[1] : 0.0
-                        Button(label) { edit.ratio = ratio }.font(.system(size: 13)).padding(.horizontal, 12)
-                            .frame(height: 36).background(edit.ratio == ratio ? .white : .clear, in: Capsule())
+                    ForEach(["自由", "原始", "全屏", "横向全屏", "1:1", "3:4", "4:3", "4:5", "5:4", "16:9", "9:16"], id: \.self) { label in
+                        Button {
+                            var next = edit
+                            if label != "自由" {
+                                let parts = label.split(separator: ":").compactMap { Double($0) }
+                                if label == "全屏" { next.ratio = screenRatio }
+                                else if label == "横向全屏" { next.ratio = 1 / screenRatio }
+                                else { next.ratio = parts.count == 2 ? parts[0] / parts[1] : 0 }
+                                next.horizontal = 0.5
+                                next.vertical = 0.5
+                                next.zoom = 1
+                            }
+                            next.cropPreset = label
+                            edit = next
+                        } label: {
+                            Text(label).font(.system(size: 13, weight: edit.cropPreset == label ? .medium : .regular))
+                                .foregroundStyle(edit.cropPreset == label ? .black : .gray)
+                                .padding(.horizontal, 12).frame(height: 29)
+                                .background(edit.cropPreset == label ? Color.black.opacity(0.055) : .clear, in: Capsule())
+                                .frame(height: 44).contentShape(Rectangle())
+                        }
                     }
                 }.padding(.horizontal, 10)
             }.scrollIndicators(.hidden).fixedSize(horizontal: false, vertical: true)

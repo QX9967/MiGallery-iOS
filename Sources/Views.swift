@@ -163,21 +163,12 @@ struct GridLayout {
 struct ZoomPhoto: View {
     let photo: Photo
     var returning = false
+    var tap: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var scale: CGFloat = 1
     @GestureState private var magnification: CGFloat = 1
 
     var body: some View {
-        #if os(iOS)
-        if photo.video {
-            VideoPreview(photo: photo).id(photo.asset.modificationDate)
-        } else { image }
-        #else
-        image
-        #endif
-    }
-
-    private var image: some View {
         Picture(photo: photo, large: true)
             .scaleEffect(returning ? 1 : min(4, max(1, scale * magnification)))
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
@@ -188,56 +179,7 @@ struct ZoomPhoto: View {
             .onTapGesture(count: 2) {
                 withAnimation(reduced ? nil : .snappy(duration: 0.24)) { scale = scale == 1 ? 2 : 1 }
             }
+            .onTapGesture(perform: tap)
             .onDisappear { scale = 1 }
     }
 }
-
-#if os(iOS)
-private struct VideoPreview: View {
-    let photo: Photo
-    @State private var player: AVPlayer?
-    @State private var request: PHImageRequestID?
-    @State private var failed = false
-    @State private var token = UUID()
-
-    var body: some View {
-        ZStack {
-            if let player {
-                VideoPlayer(player: player)
-            } else {
-                Picture(photo: photo, large: true)
-                if request != nil {
-                    ProgressView().padding().background(.regularMaterial, in: Circle())
-                } else {
-                    Button(action: play) {
-                        Image(systemName: failed ? "arrow.clockwise" : "play.fill")
-                            .font(.title2).frame(width: 60, height: 60).background(.regularMaterial, in: Circle())
-                    }.accessibilityLabel(failed ? "重新加载视频" : "播放视频")
-                }
-            }
-        }.onDisappear {
-            token = UUID()
-            player?.pause()
-            player = nil
-            if let request { PHImageManager.default().cancelImageRequest(request) }
-            request = nil
-        }
-    }
-
-    private func play() {
-        let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = true
-        let key = UUID()
-        token = key
-        request = PHImageManager.default().requestPlayerItem(forVideo: photo.asset, options: options) { item, _ in
-            DispatchQueue.main.async {
-                guard token == key else { return }
-                request = nil
-                guard let item else { failed = true; return }
-                player = AVPlayer(playerItem: item)
-                player?.play()
-            }
-        }
-    }
-}
-#endif

@@ -214,6 +214,7 @@ struct MediaAdjustments: Codable, Equatable {
     var maxSide = 0
     var musicVolume = 0.45
 
+    var cropPreset = "自由"
     var ratio = 0.0
     var zoom = 1.0
     var horizontal = 0.5
@@ -228,14 +229,35 @@ struct MediaAdjustments: Codable, Equatable {
     var start = 0.0
     var end: Double?
 
+    mutating func resetCrop() {
+        turns = 0
+        mirrored = false
+        rotation = 0
+        keystoneX = 0
+        keystoneY = 0
+        cropPreset = "自由"
+        ratio = 0
+        zoom = 1
+        horizontal = 0.5
+        vertical = 0.5
+    }
+
     // Positive deltas pull the moving corner inward. Keep the opposite corner fixed.
     mutating func resizeCorner(in box: CGRect, left: Bool, top: Bool, dx: Double, dy: Double,
-                               initial: MediaAdjustments) {
-        let rect = initial.cropRect(box)
+                               initial: MediaAdjustments, lockedRatio: Double? = nil) {
+        var start = initial
+        if let lockedRatio { start.ratio = lockedRatio }
+        let rect = start.cropRect(box)
         let limitX = left ? rect.maxX - box.minX : box.maxX - rect.minX
         let limitY = top ? rect.maxY - box.minY : box.maxY - rect.minY
-        let w = min(limitX, max(box.width / 8, rect.width * (1 - dx)))
-        let h = min(limitY, max(box.height / 8, rect.height * (1 - dy)))
+        var w = min(limitX, max(box.width / 8, rect.width * (1 - dx)))
+        var h = min(limitY, max(box.height / 8, rect.height * (1 - dy)))
+        if lockedRatio != nil {
+            let change = abs(dx) >= abs(dy) ? dx : dy
+            let factor = min(limitX / rect.width, limitY / rect.height, max(start.zoom / 4, 1 - change))
+            w = rect.width * factor
+            h = rect.height * factor
+        }
         ratio = w / h
         zoom = max(1, min(4, box.width / w, box.height / h))
         let actual = cropRect(box)

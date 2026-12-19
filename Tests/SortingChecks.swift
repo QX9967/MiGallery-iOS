@@ -116,7 +116,25 @@ struct SortingChecks {
                 precondition(rect == CGRect(x: left ? 200 : 0, y: top ? 0 : 300, width: 600, height: 300))
             }
         }
-        print("PASS — free crop anchors all four opposite corners")
+        var fixed = MediaAdjustments()
+        fixed.exposure = 0.7
+        fixed.cropPreset = "1:1"
+        fixed.ratio = 1
+        let start = fixed
+        fixed.resizeCorner(in: sourceBox, left: true, top: false, dx: 0.35, dy: 0.1, initial: start, lockedRatio: 1)
+        let square = fixed.cropRect(sourceBox)
+        precondition(abs(square.width - square.height) < 0.001)
+        precondition(abs(square.maxX - start.cropRect(sourceBox).maxX) < 0.001)
+        precondition(abs(square.maxY - start.cropRect(sourceBox).maxY) < 0.001)
+        fixed.turns = 3
+        fixed.rotation = -15
+        fixed.keystoneX = 0.2
+        fixed.mirrored = true
+        fixed.resetCrop()
+        var expectedCropReset = MediaAdjustments()
+        expectedCropReset.exposure = 0.7
+        precondition(fixed == expectedCropReset)
+        print("PASS — four free corners, locked crop and independent crop reset")
         var history = EditHistory(MediaAdjustments())
         history.begin()
         for i in 1...100 {

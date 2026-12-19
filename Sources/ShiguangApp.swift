@@ -783,35 +783,26 @@ private struct PageHeader<Menus: View>: ViewModifier {
     }
 }
 
-// The gate stays closed through the snap animation, including a cancelled swipe.
-// Action closures check it as well as the visual disabled state, since UIKit
-// can deliver a button release before SwiftUI has redrawn the hierarchy.
+// A recognized pan cancels its original touch. New touches are independent
+// and can interact with the destination while the page finishes sliding.
 @MainActor @Observable
 private final class TabMotion {
-    enum Phase { case idle, dragging, settling }
+    enum Phase { case idle, dragging }
     private(set) var phase = Phase.idle
     private(set) var drag: CGFloat = 0
     var acceptsTap: Bool { phase == .idle }
     var locked: Bool { phase != .idle }
 
     func update(_ dx: CGFloat, width: CGFloat, albums: Bool) {
-        guard phase != .settling else { return }
         phase = .dragging
         drag = albums ? min(width, max(0, dx)) : max(-width, min(0, dx))
     }
 
     func settle(on target: Bool, selection: Binding<Bool>, reduced: Bool) {
-        guard phase != .settling else { return }
-        phase = .settling
-        withAnimation(reduced ? nil : .snappy(duration: 0.24, extraBounce: 0), completionCriteria: .removed) {
+        phase = .idle
+        withAnimation(reduced ? nil : .easeOut(duration: 0.16)) {
             selection.wrappedValue = target
             drag = 0
-        } completion: {
-            // A swipe at the outer boundary may have no distance to animate.
-            Task { @MainActor in
-                await Task.yield()
-                self.phase = .idle
-            }
         }
     }
 }

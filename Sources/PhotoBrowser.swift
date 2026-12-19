@@ -12,7 +12,6 @@ struct PhotoBrowser: View {
     let selecting: Bool
     let locations: ThumbnailLocations
     let canEdit: Bool
-    @Environment(\.colorScheme) private var scheme
     @Binding var selection: Set<String>
     let close: () -> Void
     @State private var index: Int
@@ -21,6 +20,12 @@ struct PhotoBrowser: View {
     @State private var adding: AssetBatch?
     @State private var expanded = false
     @State private var playing = false
+    @State private var immersive = false
+    @State private var sharing = false
+    #if os(iOS)
+    @State private var movie = PreviewMovie()
+    @Environment(\.scenePhase) private var phase
+    #endif
     @State private var details = false
     @State private var editing: Photo?
     @State private var deletion: AssetBatch?
@@ -47,17 +52,41 @@ struct PhotoBrowser: View {
 
     var body: some View {
         GeometryReader { bounds in
-            VStack(spacing: 0) {
-                header.opacity(max(0, 1 - fade * 1.8))
-                viewer
-                if !details { toolbar.opacity(max(0, 1 - fade * 1.8)) }
+            ZStack {
+                viewer.ignoresSafeArea()
+                if !immersive {
+                    floatingControls(compact: bounds.size.height < 420)
+                        .opacity(max(0, 1 - fade * 1.8))
+                        .allowsHitTesting(!closing && axis == nil)
+                        .transition(.opacity)
+                }
             }
             .frame(width: bounds.size.width, height: details ? bounds.size.height * 0.46 : bounds.size.height)
             .animation(spring, value: details)
         }
-        .background { Color.previewCanvas.opacity(1 - fade).ignoresSafeArea() }
+        .background { (immersive ? Color.black : Color.white).opacity(1 - fade).ignoresSafeArea() }
         .contentShape(Rectangle())
-        .environment(\.colorScheme, selecting && current?.video == true ? .dark : scheme)
+        .environment(\.colorScheme, .light)
+        #if os(iOS)
+        .statusBarHidden(immersive)
+        .persistentSystemOverlays(immersive ? .hidden : .automatic)
+        .sheet(isPresented: $sharing) { if let current { ShareSelection(photos: [current]) } }
+        .onChange(of: id, initial: true) { _, _ in
+            movie.reset()
+            if selecting, let current, current.video { movie.toggle(current, library: library) }
+        }
+        .onChange(of: phase) { _, next in if next == .background { pauseMedia() } }
+        .onChange(of: details || sharing || editing != nil || adding != nil || deletion != nil) { _, shown in
+            if shown { pauseMedia() }
+        }
+        .onChange(of: current?.asset.modificationDate) { _, _ in movie.reset() }
+        .onDisappear { movie.reset() }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+            if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+                pauseMedia()
+            }
+        }
+        #endif
         .edgeBack(enabled: !library.saving && !details && editing == nil && adding == nil) { close() }
         .disabled(library.saving || closing)
         .onAppear {
@@ -78,6 +107,35 @@ struct PhotoBrowser: View {
         .modifier(ConfirmDelete(batch: $deletion) { _ in close() })
         .onChange(of: library.loading) { _, loading in
             if !loading && current == nil && !library.saving { close() }
+        }
+    }
+
+    private func floatingControls(compact: Bool) -> some View {
+        VStack(spacing: 0) {
+            header
+                .background {
+                    LinearGradient(colors: [.white.opacity(0.98), .white.opacity(0.88), .white.opacity(0.45)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .background(.ultraThinMaterial).ignoresSafeArea(edges: .top)
+                }
+            if current?.live == true {
+                Button { playing.toggle() } label: {
+                    Label(playing ? "停止" : "动态照片", systemImage: "livephoto")
+                        .font(.caption).padding(.vertical, 7).padding(.horizontal, 11)
+                        .background(.regularMaterial, in: Capsule())
+                }.buttonStyle(.plain).padding(.top, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 18)
+            }
+            Spacer(minLength: 0)
+            if !details {
+                #if os(iOS)
+                if let current, current.video {
+                    MovieControls(photo: current, movie: movie)
+                        .padding(.horizontal, 24).padding(.bottom, compact ? 8 : 20)
+                }
+                #endif
+                toolbar.padding(.bottom, 2)
+            }
         }
     }
 
@@ -149,15 +207,6 @@ struct PhotoBrowser: View {
                         }
                         .offset(destination?.offset ?? CGSize(width: offset.width, height: reduced ? 0 : offset.height))
                         .opacity((closing || !expanded) && destination == nil ? 0 : 1)
-                    if current.live {
-                        Button { playing.toggle() } label: {
-                            Label(playing ? "停止" : "动态照片", systemImage: "livephoto")
-                                .font(.caption).padding(.vertical, 5).padding(.horizontal, 9)
-                                .background(.thinMaterial, in: Capsule())
-                                .overlay(Capsule().stroke(.secondary.opacity(0.18)))
-                        }.buttonStyle(.plain).foregroundStyle(.secondary)
-                            .padding(.horizontal, 20).padding(.top, 12).opacity(1 - fade)
-                    }
                 } else {
                     ContentUnavailableView("项目已不可用", systemImage: "photo")
                 }
@@ -173,18 +222,39 @@ struct PhotoBrowser: View {
         }
     }
 
+    private func toggleChrome() {
+        guard !changingPage && !closing && axis == nil else { return }
+        withAnimation(reduced ? nil : .easeInOut(duration: 0.18)) { immersive.toggle() }
+    }
+
+    private func pauseMedia() {
+        playing = false
+        #if os(iOS)
+        movie.pause()
+        #endif
+    }
+
     @ViewBuilder private func media(_ photo: Photo) -> some View {
         #if os(iOS)
         if photo.live && playing {
             ZStack {
                 Picture(photo: photo, large: true)
                 LivePlayback(photo: photo, playing: $playing)
-            }
-        } else if photo.video && selecting {
-            SelectionMovie(photo: photo, controlsOpacity: max(0, 1 - fade * 1.8))
-        } else { ZoomPhoto(photo: photo, returning: closing) }
+            }.contentShape(Rectangle()).onTapGesture(perform: toggleChrome)
+        } else if photo.video {
+            ZStack {
+                if let player = movie.player {
+                    MovieSurface(player: player)
+                        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime, object: player.currentItem)) { _ in movie.pause() }
+                        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: player.currentItem)) { _ in
+                            movie.reset()
+                            library.message = "视频播放失败，请重新加载。"
+                        }
+                } else { Picture(photo: photo, large: true) }
+            }.contentShape(Rectangle()).onTapGesture(perform: toggleChrome)
+        } else { ZoomPhoto(photo: photo, returning: closing, tap: toggleChrome) }
         #else
-        ZoomPhoto(photo: photo, returning: closing)
+        ZoomPhoto(photo: photo, returning: closing, tap: toggleChrome)
         #endif
     }
 
@@ -197,7 +267,6 @@ struct PhotoBrowser: View {
             .onChanged { value in
                 guard !changingPage, !closing else { return }
                 if value.startLocation.x <= 24 && value.translation.width > 0 && axis == nil { return }
-                if current?.video == true && value.startLocation.y > height - 84 { return }
                 let v = value.translation
                 if axis == nil {
                     axis = PagingAxis.lock(x: v.width, y: v.height)
@@ -287,13 +356,10 @@ struct PhotoBrowser: View {
     private var toolbar: some View {
         HStack(spacing: 0) {
             if !selecting {
+                Button { sharing = true } label: { tool("发送", "square.and.arrow.up") }
                 if canEdit {
-                    Button { playing = false; editing = current } label: { tool("编辑", "slider.horizontal.3") }
+                    Button { pauseMedia(); editing = current } label: { tool("编辑", "scissors") }
                 }
-                Button {
-                    playing = false
-                    adding = AssetBatch([id])
-                } label: { tool("添加到", "plus.circle") }
             }
             Button {
                 if let current { Task { await library.toggleFavorite(current) } }
@@ -303,12 +369,15 @@ struct PhotoBrowser: View {
             }.disabled(library.loading)
             if !selecting {
                 Button { playing = false; deletion = AssetBatch([id]) } label: { tool("删除", "trash") }
-                Button { playing = false; details = true } label: { tool("详情", "info.circle") }
+                Menu {
+                    Button("添加到", systemImage: "plus.circle") { adding = AssetBatch([id]) }
+                    Button("详情", systemImage: "info.circle") { details = true }
+                } label: { tool("更多", "ellipsis.circle") }.menuStyle(.button).menuIndicator(.hidden)
             }
         }.buttonStyle(.plain).foregroundStyle(.primary)
             .disabled(current == nil || changingPage)
             .padding(.horizontal, 7).frame(width: selecting ? 104 : nil)
-            .floatingSurface().padding(.horizontal, 22)
+            .background(.white.opacity(0.81), in: Capsule()).floatingSurface().padding(.horizontal, 24)
     }
 
     private func tool(_ title: String, _ icon: String) -> some View {
@@ -317,14 +386,6 @@ struct PhotoBrowser: View {
             Text(title).font(.system(size: 11, weight: .medium))
         }.frame(maxWidth: .infinity, minHeight: 56).contentShape(Rectangle())
     }
-}
-
-private extension Color {
-    #if os(iOS)
-    static let previewCanvas = Color(uiColor: .systemBackground)
-    #else
-    static let previewCanvas = Color(nsColor: .windowBackgroundColor)
-    #endif
 }
 
 #if os(iOS)
@@ -336,6 +397,7 @@ private struct LivePlayback: UIViewRepresentable {
     final class Coordinator: NSObject, PHLivePhotoViewDelegate {
         var request: PHImageRequestID?
         var active = true
+        let audioID = UUID()
         var finish: () -> Void
         init(finish: @escaping () -> Void) { self.finish = finish }
         func livePhotoView(_ livePhotoView: PHLivePhotoView, didEndPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
@@ -365,6 +427,13 @@ private struct LivePlayback: UIViewRepresentable {
                     library.message = "无法加载实况照片，请检查网络或原件。"
                     return
                 }
+                do { try GalleryAudio.activate(coordinator.audioID) }
+                catch {
+                    coordinator.finish()
+                    library.message = "无法启用实况声音，请检查音频输出。"
+                    return
+                }
+                view.isMuted = false
                 view.livePhoto = live
                 view.startPlayback(with: .full)
             }
@@ -377,6 +446,7 @@ private struct LivePlayback: UIViewRepresentable {
         view.delegate = nil
         if let request = coordinator.request { PHImageManager.default().cancelImageRequest(request) }
         view.stopPlayback()
+        GalleryAudio.release(coordinator.audioID)
     }
 }
 
@@ -387,85 +457,186 @@ struct MovieSurface: UIViewRepresentable {
     let player: AVPlayer
     func makeUIView(context: Context) -> Surface { Surface() }
     func updateUIView(_ view: Surface, context: Context) {
-        (view.layer as? AVPlayerLayer)?.player = player
+        guard let layer = view.layer as? AVPlayerLayer else { return }
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        layer.backgroundColor = UIColor.clear.cgColor
+        layer.videoGravity = .resizeAspect
+        if layer.player !== player { layer.player = player }
     }
 }
 
-private struct SelectionMovie: View {
-    let photo: Photo
-    let controlsOpacity: Double
-    @State private var player: AVPlayer?
-    @State private var request: PHImageRequestID?
-    @State private var paused = false
-    @State private var muted = true
-    @State private var position = 0.0
-    @State private var seeking = false
-    @State private var failed = false
-    @State private var token = UUID()
+// Playback belongs to the visible player. Dismissing an older view must not
+// deactivate the session of a newer video, Live Photo or editor preview.
+@MainActor
+enum GalleryAudio {
+    private static var owner: UUID?
 
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            if let player {
-                MovieSurface(player: player)
-                HStack(spacing: 12) {
-                    Button {
-                        if paused {
-                            if position >= photo.asset.duration - 0.15 { player.seek(to: .zero) }
-                            player.play()
-                        } else { player.pause() }
-                        paused.toggle()
-                    } label: { Image(systemName: paused ? "play.fill" : "pause.fill").frame(width: 36, height: 44) }
-                    .accessibilityLabel(paused ? "播放" : "暂停")
-                    Slider(value: $position, in: 0...max(0.1, photo.asset.duration)) { active in
-                        seeking = active
-                        if active { player.pause() }
-                        else {
-                            player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
-                            if !paused { player.play() }
-                        }
-                    }.accessibilityLabel("播放进度").tint(.secondary)
-                    Button { muted.toggle(); player.isMuted = muted } label: {
-                        Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 36, height: 44)
-                    }.accessibilityLabel(muted ? "开启声音" : "静音")
-                }.buttonStyle(.plain).padding(.horizontal, 12).floatingSurface().padding(22).opacity(controlsOpacity)
-                    .onReceive(Timer.publish(every: 0.18, on: .main, in: .common).autoconnect()) { _ in
-                        let time = player.currentTime().seconds
-                        guard !seeking, time.isFinite else { return }
-                        position = min(max(time, 0), photo.asset.duration)
-                        if player.rate == 0 && time >= photo.asset.duration - 0.15 { paused = true }
-                    }
-            } else {
-                Picture(photo: photo, large: true).overlay {
-                    if failed { Button("重新加载视频", action: load).buttonStyle(.bordered) }
-                    else { ProgressView() }
-                }
-            }
+    static func activate(_ token: UUID) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .moviePlayback)
+        try session.setActive(true)
+        owner = token
+    }
+
+    static func release(_ token: UUID) {
+        guard owner == token else { return }
+        owner = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+@MainActor @Observable
+private final class PreviewMovie {
+    private(set) var player: AVPlayer?
+    private(set) var paused = true
+    private(set) var muted = false
+    private(set) var loading = false
+    private(set) var position = 0.0
+    private(set) var seeking = false
+    private var request: PHImageRequestID?
+    private var observer: Any?
+    private var token = UUID()
+    private var resume = false
+
+    func toggle(_ photo: Photo, library: Library) {
+        guard !loading else { return }
+        if !paused { pause(); return }
+        if let player {
+            if position >= photo.asset.duration - 0.08 { player.seek(to: .zero); position = 0 }
+            play(player, library: library)
+            return
         }
-        .onAppear(perform: load)
-        .onDisappear {
-            token = UUID()
-            if let request { PHImageManager.default().cancelImageRequest(request) }
-            player?.pause()
-            player = nil
+        loading = true
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        let key = token
+        request = PHImageManager.default().requestPlayerItem(forVideo: photo.asset, options: options) { [weak self] item, _ in
+            DispatchQueue.main.async {
+                guard let self, self.token == key else { return }
+                self.request = nil
+                self.loading = false
+                guard let item else { library.message = "视频加载失败，请检查网络或原件。"; return }
+                let player = AVPlayer(playerItem: item)
+                self.player = player
+                if self.position > 0 {
+                    player.seek(to: CMTime(seconds: self.position, preferredTimescale: 600))
+                }
+                self.observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
+                    MainActor.assumeIsolated {
+                        guard let self, self.token == key, !self.seeking, time.seconds.isFinite else { return }
+                        self.position = min(photo.asset.duration, max(0, time.seconds))
+                    }
+                }
+                self.play(player, library: library)
+            }
         }
     }
 
-    private func load() {
-        let key = UUID()
-        token = key
-        failed = false
-        let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = true
-        request = PHImageManager.default().requestPlayerItem(forVideo: photo.asset, options: options) { item, _ in
-            DispatchQueue.main.async {
-                guard key == token else { return }
-                guard let item else { failed = true; return }
-                let movie = AVPlayer(playerItem: item)
-                movie.isMuted = muted
-                player = movie
-                movie.play()
-            }
+    private func play(_ player: AVPlayer, library: Library) {
+        do { try GalleryAudio.activate(token) }
+        catch { library.message = "无法启用音频，请检查当前音频输出后重试。"; return }
+        player.volume = 1
+        player.isMuted = muted
+        paused = false
+        player.play()
+    }
+
+    func pause() {
+        if loading {
+            if let request { PHImageManager.default().cancelImageRequest(request) }
+            request = nil
+            token = UUID()
+            loading = false
         }
+        player?.pause()
+        paused = true
+        resume = false
+        GalleryAudio.release(token)
+    }
+
+    func reset() {
+        pause()
+        if let observer { player?.removeTimeObserver(observer) }
+        observer = nil
+        player = nil
+        token = UUID()
+        position = 0
+        seeking = false
+        muted = false
+    }
+
+    func mute() {
+        muted.toggle()
+        player?.isMuted = muted
+    }
+
+    func scrub(_ seconds: Double) {
+        if !seeking {
+            seeking = true
+            resume = !paused
+            player?.pause()
+        }
+        position = seconds
+        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+    }
+
+    func finishSeeking(_ photo: Photo, library: Library) {
+        guard seeking else { return }
+        seeking = false
+        if let player {
+            player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                        toleranceBefore: .zero, toleranceAfter: .zero)
+            if resume { player.play() }
+        } else { toggle(photo, library: library) }
+        resume = false
+    }
+}
+
+private struct MovieControls: View {
+    let photo: Photo
+    let movie: PreviewMovie
+    @EnvironmentObject private var library: Library
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Button { movie.toggle(photo, library: library) } label: {
+                if movie.loading { ProgressView().frame(width: 44, height: 44) }
+                else {
+                    Image(systemName: movie.paused ? "play.fill" : "pause.fill")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+            }.accessibilityLabel(movie.paused ? "播放视频" : "暂停视频")
+            progress
+            Button { movie.mute() } label: {
+                Image(systemName: movie.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel(movie.muted ? "开启声音" : "静音")
+        }
+        .foregroundStyle(Color(white: 0.36)).font(.system(size: 17))
+        .buttonStyle(.plain).padding(.horizontal, 6)
+        .background(.white.opacity(0.84), in: Capsule()).floatingSurface()
+    }
+
+    private var progress: some View {
+        let duration = max(0.01, photo.asset.duration)
+        return GeometryReader { g in
+            let width = max(1, g.size.width)
+            Capsule().fill(.black.opacity(0.14)).frame(height: movie.seeking ? 9 : 6)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(.black.opacity(0.4)).frame(width: width * min(1, movie.position / duration))
+                }
+                .frame(height: 44).contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                    movie.scrub(duration * min(1, max(0, value.location.x / width)))
+                }.onEnded { _ in movie.finishSeeking(photo, library: library) })
+        }.frame(height: 44)
+            .accessibilityElement().accessibilityLabel("播放进度")
+            .accessibilityValue(String(format: "%.1f 秒，共 %.1f 秒", movie.position, duration))
+            .accessibilityAdjustableAction { direction in
+                movie.scrub(min(duration, max(0, movie.position + (direction == .increment ? 5 : -5))))
+                movie.finishSeeking(photo, library: library)
+            }
     }
 }
 #endif

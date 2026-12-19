@@ -3,7 +3,6 @@ import SwiftUI
 @preconcurrency import AVFoundation
 import PhotosUI
 import CoreImage
-import Vision
 
 private struct EditSession: Equatable {
     var edit = MediaAdjustments()
@@ -51,7 +50,12 @@ struct MediaEditor: View {
     @State private var width = 0.012
     @State private var dragBase: MediaAdjustments?
     @State private var moving: Int?
-    @State private var zoomBase: Double?
+    @State private var audioID = UUID()
+    @State private var cropInteracting = false
+    @State private var screenRatio = 9.0 / 19.5
+    @State private var pendingRender: RenderKey?
+    @State private var rendering = false
+    @State private var tracking = false
 
     init(photo: Photo) {
         self.photo = photo
@@ -100,16 +104,26 @@ struct MediaEditor: View {
                 }
             }
             .task(id: FrameKey(movie: movie, time: sampleTime, scrubbing: scrubbing)) { await sample() }
-            .task(id: RenderKey(frame: frame, edit: previewEdit)) { await render() }
+            .onChange(of: renderKey, initial: true) { _, key in enqueue(key) }
+            .background {
+                GeometryReader { bounds in
+                    Color.clear.ignoresSafeArea().onChange(of: bounds.size, initial: true) { _, size in
+                        let width = size.width + bounds.safeAreaInsets.leading + bounds.safeAreaInsets.trailing
+                        let height = size.height + bounds.safeAreaInsets.top + bounds.safeAreaInsets.bottom
+                        screenRatio = min(width, height) / max(1, width, height)
+                    }
+                }
+            }
             .onDisappear { stop() }
             .alert("编辑未完成", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
                 Button("知道了", role: .cancel) {}
             } message: { Text(problem ?? "") }
-            .confirmationDialog("放弃本次编辑？", isPresented: $discard, titleVisibility: .visible) {
+            .alert("保存本次编辑？", isPresented: $discard) {
+                Button(videoCopy ? "存为视频" : "保存", action: save).disabled(!canSave)
                 Button("放弃更改", role: .destructive) { dismiss() }
                 Button("继续编辑", role: .cancel) {}
             }
-            .alert(panel == .watermark ? "添加水印" : "添加文字", isPresented: $askingText) {
+            .alert("添加文字", isPresented: $askingText) {
                 TextField("输入文字", text: $entry)
                 Button("取消", role: .cancel) {}
                 Button("添加") { addText(entry) }
@@ -135,7 +149,7 @@ struct MediaEditor: View {
 
     private var layout: some View {
         VStack(spacing: 0) {
-            header
+            header.opacity(cropInteracting ? 0 : 1).allowsHitTesting(!cropInteracting)
             if source != nil {
                 if compact {
                     HStack(spacing: 0) {
@@ -247,24 +261,22 @@ struct MediaEditor: View {
                         stop()
                         problem = "无法播放当前片段。"
                     }
+            } else if crop, let preview {
+                CropStage(image: preview, edit: binding,
+                          liveAspect: photo.live && !videoCopy ? previewEdit.ratio : nil,
+                          interacting: $cropInteracting, track: track)
             } else if let image = comparing ? original : preview {
                 Image(decorative: image, scale: 1).resizable().scaledToFit()
                     .overlay {
-                        if crop && !comparing { CropBorder(active: dragBase != nil || zoomBase != nil) }
+                        if let stroke = currentStroke { InkPreview(mark: stroke) }
                     }
                     .overlay {
-                        if crop || panel == .mark || panel == .watermark || panel == .text {
+                        if panel == .mark || panel == .text {
                             GeometryReader { g in
                                 Color.clear.contentShape(Rectangle()).gesture(drawGesture(size: g.size))
-                                    .simultaneousGesture(MagnifyGesture().onChanged { value in
-                                        guard crop else { return }
-                                        if zoomBase == nil { zoomBase = dragBase?.zoom ?? edit.zoom; track(true) }
-                                        binding.zoom.wrappedValue = min(4, max(1, (zoomBase ?? 1) * value.magnification))
-                                    }.onEnded { _ in zoomBase = nil; track(false) })
                             }
                         }
                     }
-                    .padding(crop ? 21 : 0)
             } else { ProgressView() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -279,7 +291,7 @@ struct MediaEditor: View {
             Group {
                 switch panel {
                 case .movie, .live: timeline
-                case .crop, .format: CropTools(edit: binding, live: photo.live && !videoCopy, track: track, straighten: straighten)
+                case .crop, .format: CropTools(edit: binding, live: photo.live && !videoCopy, track: track, screenRatio: screenRatio)
                 case .adjust: TuningPanel(edit: binding, track: track, enhance: enhance)
                 case .style: filters
                 case .mark:
@@ -287,7 +299,7 @@ struct MediaEditor: View {
                         if item == .sticker { stickers = true }
                         else { entry = ""; askingText = true }
                     }.frame(minHeight: 124, alignment: .bottom).padding(.bottom, 6)
-                case .smart, .beauty, .text, .watermark, .music: otherTools
+                case .text, .music: otherTools
                 }
             }.id(panel).transition(.opacity.combined(with: .offset(y: reduced ? 0 : 6)))
             if photo.video && (panel != .movie || trimming) {
@@ -302,6 +314,7 @@ struct MediaEditor: View {
                 ToolStrip(video: photo.video, live: photo.live, panel: panel, select: select)
             }
         }.fixedSize(horizontal: false, vertical: true)
+            .opacity(cropInteracting ? 0 : 1).allowsHitTesting(!cropInteracting)
     }
 
     private var compareBar: some View {
@@ -430,14 +443,6 @@ struct MediaEditor: View {
     private var otherTools: some View {
         VStack(spacing: 10) {
             switch panel {
-            case .smart:
-                HStack(spacing: 12) {
-                    EditorCard(title: "智能美化", icon: "wand.and.stars", action: enhance)
-                    EditorCard(title: "水平校正", icon: "level", action: straighten)
-                }
-            case .beauty:
-                Text("柔肤").font(.subheadline)
-                EditRuler(name: "柔肤", value: binding.smooth, range: 0...1, track: track)
             case .music:
                 Button(movie?.music == nil ? "选择本地音乐" : "更换音乐") { musicPicker = true }
                 if movie?.music != nil {
@@ -447,9 +452,6 @@ struct MediaEditor: View {
             default:
                 HStack(spacing: 14) {
                     EditorCard(title: "添加文字", icon: "textformat") { entry = ""; askingText = true }
-                    if panel == .watermark, let date = photo.asset.creationDate {
-                        EditorCard(title: "拍摄日期", icon: "calendar") { addText(date.formatted(date: .numeric, time: .omitted)) }
-                    }
                 }
                 Text("拖动文字可调整位置").font(.footnote).foregroundStyle(.secondary)
             }
@@ -474,6 +476,7 @@ struct MediaEditor: View {
     }
 
     private func track(_ begin: Bool) {
+        tracking = begin
         if begin { history.begin() } else { history.finish() }
     }
 
@@ -484,8 +487,8 @@ struct MediaEditor: View {
     }
 
     private func drawGesture(size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: crop ? 2 : 0, coordinateSpace: .local).onChanged { drag in
-            guard zoomBase == nil, size.width > 0, size.height > 0 else { return }
+        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { drag in
+            guard size.width > 0, size.height > 0 else { return }
             let p = CGPoint(x: min(1, max(0, drag.location.x / size.width)),
                             y: min(1, max(0, drag.location.y / size.height)))
             let first = dragBase == nil
@@ -496,33 +499,7 @@ struct MediaEditor: View {
             }
             guard let initial = dragBase else { return }
             var next = edit
-            if crop {
-                guard let frame else { return }
-                let box = CGRect(origin: .zero, size: initial.orientedSize(frame.extent.size))
-                let from = drag.startLocation
-                let edgeX = min(from.x, size.width - from.x) < 26
-                let edgeY = min(from.y, size.height - from.y) < 26
-                if edgeX && edgeY {
-                    let dx = drag.translation.width / size.width * (from.x < size.width / 2 ? 1 : -1)
-                    let dy = drag.translation.height / size.height * (from.y < size.height / 2 ? 1 : -1)
-                    if photo.live && !videoCopy {
-                        next.zoom = min(4, max(1, initial.zoom / max(0.25, 1 - (dx + dy) / 2)))
-                    } else {
-                        next.resizeCorner(in: box, left: from.x < size.width / 2, top: from.y < size.height / 2,
-                                          dx: dx, dy: dy, initial: initial)
-                    }
-                } else {
-                    let rect = initial.cropRect(box)
-                    if box.width - rect.width > 0.1 {
-                        let delta = drag.translation.width / size.width * rect.width / (box.width - rect.width)
-                        next.horizontal = min(1, max(0, initial.horizontal - delta))
-                    }
-                    if box.height - rect.height > 0.1 {
-                        let delta = drag.translation.height / size.height * rect.height / (box.height - rect.height)
-                        next.vertical = min(1, max(0, initial.vertical - delta))
-                    }
-                }
-            } else if panel == .mark && tool == .eraser {
+            if panel == .mark && tool == .eraser {
                 next.marks.removeAll { $0.hits(p) }
             } else if let moving, let origin = initial.marks[moving].points.first {
                 next.marks[moving].points = [CGPoint(x: min(1, max(0, origin.x + drag.translation.width / size.width)),
@@ -540,17 +517,16 @@ struct MediaEditor: View {
         }.onEnded { _ in
             dragBase = nil
             moving = nil
-            if zoomBase == nil { track(false) }
+            track(false)
         }
     }
 
     private func addText(_ text: String, sticker: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let watermark = panel == .watermark
-        let center = CGPoint(x: watermark ? 0.78 : 0.5, y: watermark ? 0.92 : 0.5)
+        let center = CGPoint(x: 0.5, y: 0.5)
         let mark = EditorMark(tool: sticker ? .sticker : .text, points: [center],
-                              color: panel == .mark ? ink : 1, width: sticker ? 0.2 : watermark ? 0.043 : 0.08,
+                              color: panel == .mark ? ink : 1, width: sticker ? 0.2 : 0.08,
                               text: String(trimmed.prefix(100)))
         change { $0.edit.marks.append(mark) }
     }
@@ -569,21 +545,6 @@ struct MediaEditor: View {
             $0.edit.vibrance = 0.25
             $0.edit.shadows = 0.18
             $0.edit.sharpness = 0.25
-        }
-    }
-
-    private func straighten() {
-        guard let original else { return }
-        busy = "正在检测水平线"
-        Task {
-            let angle: Double? = await Task.detached {
-                let request = VNDetectHorizonRequest()
-                try? VNImageRequestHandler(cgImage: original).perform([request])
-                return request.results?.first.map { $0.angle * 180 / .pi }
-            }.value
-            busy = nil
-            if let angle { binding.rotation.wrappedValue = max(-45, min(45, angle)) }
-            else { problem = "没有检测到水平线，请使用旋转刻度手动校正。" }
         }
     }
 
@@ -626,6 +587,10 @@ struct MediaEditor: View {
         let av = AVPlayer(playerItem: item)
         let start = position >= end - 0.05 || photo.live ? edit.start : max(edit.start, position)
         av.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        do { try GalleryAudio.activate(audioID) }
+        catch { problem = "无法启用声音，请检查音频输出。"; return }
+        av.volume = 1
+        av.isMuted = false
         player = av
         observer = av.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak av] time in
             guard let av, player === av, time.seconds.isFinite else { return }
@@ -639,6 +604,7 @@ struct MediaEditor: View {
         observer = nil
         player?.pause()
         player = nil
+        GalleryAudio.release(audioID)
     }
 
     private func rebuild(music: EditorFile?, item: PhotosPickerItem? = nil) {
@@ -699,23 +665,57 @@ struct MediaEditor: View {
     }
 
     private struct RenderKey: Equatable {
-        let frame: CIImage?
+        let frame: CIImage
         let edit: MediaAdjustments
+        let interactive: Bool
     }
 
-    private func render() async {
-        guard let frame else { return }
-        let value = previewEdit
-        let needsOriginal = frame != originalFrame
-        let result = await Task.detached(priority: .userInitiated) {
-            let adjusted = value.render(frame)
-            return (EditSource.context.createCGImage(adjusted, from: adjusted.extent),
-                    needsOriginal ? EditSource.context.createCGImage(frame, from: frame.extent) : nil)
-        }.value
-        if !Task.isCancelled {
-            preview = result.0
-            if needsOriginal { original = result.1; originalFrame = frame }
-            if preview == nil { problem = "无法渲染预览，请重置后重试。" }
+    private var currentStroke: EditorMark? {
+        guard panel == .mark, let start = dragBase, edit.marks.count > start.marks.count,
+              let stroke = edit.marks.last, [.pen, .signature, .box].contains(stroke.tool) else { return nil }
+        return stroke
+    }
+
+    private var renderKey: RenderKey? {
+        guard let frame else { return nil }
+        var settings = previewEdit
+        if currentStroke != nil { settings.marks.removeLast() }
+        if crop {
+            // CropStage moves a mask over this uncropped image, keeping all
+            // original pixels available while the user drags the corners.
+            settings.zoom = 1
+            settings.horizontal = 0.5
+            settings.vertical = 0.5
+            settings.ratio = 0
+            settings.cropPreset = "自由"
+        }
+        return RenderKey(frame: frame, edit: settings, interactive: tracking && !cropInteracting)
+    }
+
+    // Publish completed frames even during a continuous gesture. At most one
+    // frame is being rendered, and only the latest pending request is retained.
+    private func enqueue(_ key: RenderKey?) {
+        pendingRender = key
+        guard !rendering, key != nil else { return }
+        rendering = true
+        Task {
+            defer { rendering = false }
+            while let request = pendingRender {
+                pendingRender = nil
+                let input = request.frame
+                let needsOriginal = input != originalFrame
+                let pair = await Task.detached(priority: .userInitiated) {
+                    let scale = request.interactive ? min(1, 780 / max(input.extent.width, input.extent.height)) : 1
+                    let previewInput = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    let adjusted = request.edit.render(previewInput)
+                    let context = EditSource.context
+                    return (context.createCGImage(adjusted, from: adjusted.extent),
+                            needsOriginal ? context.createCGImage(input, from: input.extent) : nil)
+                }.value
+                preview = pair.0
+                if needsOriginal { original = pair.1; originalFrame = input }
+                if preview == nil && pendingRender == nil { problem = "无法渲染预览，请重置后重试。" }
+            }
         }
     }
 
@@ -742,6 +742,133 @@ private extension View {
     func chrome(_ visible: Bool = true) -> some View {
         background(.white.opacity(visible ? 0.74 : 0), in: Capsule())
             .shadow(color: .black.opacity(visible ? 0.09 : 0), radius: 9, y: 1)
+    }
+}
+
+// Keep the entire image stationary when resizing a corner. Once released,
+// the new crop becomes the fitted viewport, with the unused area masked.
+private struct CropStage: View {
+    let image: CGImage
+    @Binding var edit: MediaAdjustments
+    let liveAspect: Double?
+    @Binding var interacting: Bool
+    let track: (Bool) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var initial: MediaAdjustments?
+    @State private var pinching = false
+    @State private var corner: CGPoint?
+
+    private var bounds: CGRect {
+        CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    }
+
+    private func selection(_ value: MediaAdjustments) -> CGRect {
+        var settings = value
+        if let liveAspect { settings.ratio = liveAspect }
+        let rect = settings.cropRect(bounds)
+        return CGRect(x: rect.minX, y: bounds.height - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            let area = CGRect(origin: .zero, size: g.size).insetBy(dx: 23, dy: 22)
+            let crop = selection(edit)
+            let focus = corner != nil ? selection(initial ?? edit) : crop
+            let scale = max(0.001, min(area.width / focus.width, area.height / focus.height))
+            let x = area.midX - focus.midX * scale
+            let y = area.midY - focus.midY * scale
+            let frame = CGRect(x: x + crop.minX * scale, y: y + crop.minY * scale,
+                               width: crop.width * scale, height: crop.height * scale)
+            ZStack(alignment: .topLeading) {
+                Image(decorative: image, scale: 1).resizable()
+                    .frame(width: bounds.width * scale, height: bounds.height * scale)
+                    .offset(x: x, y: y)
+                Color(white: 0.95).opacity(interacting ? 0.46 : 1)
+                    .mask {
+                        Rectangle().overlay(alignment: .topLeading) {
+                            Rectangle().frame(width: frame.width, height: frame.height)
+                                .offset(x: frame.minX, y: frame.minY).blendMode(.destinationOut)
+                        }.compositingGroup()
+                    }
+                CropBorder(active: interacting)
+                    .frame(width: frame.width, height: frame.height)
+                    .offset(x: frame.minX, y: frame.minY)
+            }
+            .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+            .clipped().contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1).onChanged { drag in
+                guard !pinching else { return }
+                if initial == nil {
+                    let point = drag.startLocation
+                    guard frame.insetBy(dx: -22, dy: -22).contains(point) else { return }
+                    if min(abs(point.x - frame.minX), abs(point.x - frame.maxX)) <= 28 &&
+                        min(abs(point.y - frame.minY), abs(point.y - frame.maxY)) <= 28 {
+                        corner = CGPoint(x: point.x < frame.midX ? 0 : 1, y: point.y < frame.midY ? 0 : 1)
+                    }
+                    begin()
+                }
+                guard let start = initial else { return }
+                let old = selection(start)
+                let dx = drag.translation.width / scale
+                let dy = drag.translation.height / scale
+                var next = start
+                if let corner {
+                    let u = dx / old.width * (corner.x == 0 ? 1 : -1)
+                    let v = dy / old.height * (corner.y == 0 ? 1 : -1)
+                    let locked = liveAspect ?? (start.cropPreset == "自由" ? nil : start.ratio)
+                    next.resizeCorner(in: bounds, left: corner.x == 0, top: corner.y == 0,
+                                      dx: u, dy: v, initial: start, lockedRatio: locked)
+                    if liveAspect != nil { next.ratio = start.ratio }
+                } else {
+                    let maxX = bounds.width - old.width
+                    let maxY = bounds.height - old.height
+                    if maxX > 0.01 { next.horizontal = min(1, max(0, start.horizontal - dx / maxX)) }
+                    if maxY > 0.01 { next.vertical = min(1, max(0, start.vertical - dy / maxY)) }
+                }
+                edit = next
+            }.onEnded { _ in if !pinching { finish() } })
+            .simultaneousGesture(MagnifyGesture().onChanged { gesture in
+                pinching = true
+                corner = nil
+                begin()
+                edit.zoom = max(1, min(4, (initial?.zoom ?? 1) * gesture.magnification))
+            }.onEnded { _ in pinching = false; finish() })
+            .onDisappear { if interacting { finish() } }
+        }
+    }
+    private func begin() {
+        guard initial == nil else { return }
+        track(true)
+        initial = edit
+        interacting = true
+    }
+    private func finish() {
+        guard initial != nil else { return }
+        track(false)
+        withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
+            initial = nil
+            corner = nil
+            interacting = false
+        }
+    }
+}
+
+private struct InkPreview: View {
+    let mark: EditorMark
+    var body: some View {
+        Canvas { context, size in
+            let points = mark.points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+            guard let first = points.first, let last = points.last else { return }
+            var path = Path()
+            if mark.tool == .box {
+                path.addRect(CGRect(x: first.x, y: first.y, width: last.x - first.x, height: last.y - first.y).standardized)
+            } else {
+                path.move(to: first)
+                path.addLines(points)
+            }
+            let style = StrokeStyle(lineWidth: mark.width * min(size.width, size.height), lineCap: .round, lineJoin: .round)
+            context.stroke(path, with: .color(Color(cgColor: EditorMark.inks[mark.color])), style: style)
+        }.allowsHitTesting(false)
     }
 }
 
