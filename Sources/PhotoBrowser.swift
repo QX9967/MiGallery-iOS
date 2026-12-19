@@ -28,7 +28,6 @@ struct PhotoBrowser: View {
     #endif
     @State private var details = false
     @State private var editing: Photo?
-    @State private var deletion: AssetBatch?
     @State private var axis: PagingAxis?
     @State private var offset = CGSize.zero
     @GestureState private var dragging = false
@@ -76,7 +75,7 @@ struct PhotoBrowser: View {
             if selecting, let current, current.video { movie.toggle(current, library: library) }
         }
         .onChange(of: phase) { _, next in if next == .background { pauseMedia() } }
-        .onChange(of: details || sharing || editing != nil || adding != nil || deletion != nil) { _, shown in
+        .onChange(of: details || sharing || editing != nil || adding != nil) { _, shown in
             if shown { pauseMedia() }
         }
         .onChange(of: current?.asset.modificationDate) { _, _ in movie.reset() }
@@ -104,7 +103,6 @@ struct PhotoBrowser: View {
         #if os(iOS)
         .fullScreenCover(item: $editing) { photo in MediaEditor(photo: photo) }
         #endif
-        .modifier(ConfirmDelete(batch: $deletion) { _ in close() })
         .onChange(of: library.loading) { _, loading in
             if !loading && current == nil && !library.saving { close() }
         }
@@ -371,7 +369,14 @@ struct PhotoBrowser: View {
                 tool(liked ? "取消收藏" : "收藏", liked ? "heart.fill" : "heart").foregroundStyle(liked ? Color.red : .primary)
             }.disabled(library.loading)
             if !selecting {
-                Button { playing = false; deletion = AssetBatch([id]) } label: { tool("删除", "trash") }
+                Button {
+                    let ids = [id]
+                    pauseMedia()
+                    Task {
+                        if await library.apply(ids, to: .delete) { close() }
+                    }
+                } label: { tool("删除", "trash") }
+                .disabled(library.loading)
                 Menu {
                     Button("添加到", systemImage: "plus.circle") { adding = AssetBatch([id]) }
                     Button("详情", systemImage: "info.circle") { details = true }

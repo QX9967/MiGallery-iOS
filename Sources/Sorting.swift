@@ -21,23 +21,25 @@ enum TimelineMode: String, CaseIterable {
         case .flat: return 3
         }
     }
+}
 
-    func previewScale(_ scale: Double) -> Double {
-        let direction = scale >= 1 ? 1.0 : -1.0
-        let edge = scaled(by: direction > 0 ? 2 : 0.5) == self
-        let limit = edge ? 0.10 : 0.24
-        let distance = abs(scale - 1) * (edge ? 0.48 : 1)
-        return 1 + direction * limit * distance / (limit + distance)
+// Preserve fractional tile sizes. Only line wrapping requires an integer.
+struct ThumbnailZoom {
+    static let gap = 1.5
+    static let range = (1.0 / 9)...0.5
+    let fraction: Double
+    let overshoot: Double
+
+    init(_ requested: Double) {
+        fraction = min(Self.range.upperBound, max(Self.range.lowerBound, requested))
+        let excess = requested / fraction - 1
+        overshoot = 1 + 0.1 * excess / (0.25 + abs(excess))
     }
 
-    func scaled(by scale: Double) -> Self {
-        switch (self, scale) {
-        case (.year, 1.15...): return .month
-        case (.month, 1.15...): return .day
-        case (.day, ...0.85): return .month
-        case (.month, ...0.85): return .year
-        default: return self
-        }
+    var columns: Int { Int(floor(1 / fraction + 1e-8)) }
+
+    func side(in width: Double) -> Double {
+        max(1, (width + Self.gap) * fraction - Self.gap)
     }
 }
 
@@ -332,11 +334,15 @@ struct MediaAdjustments: Codable, Equatable {
                                initial: MediaAdjustments, lockedRatio: Double? = nil) {
         var start = initial
         if let lockedRatio { start.ratio = lockedRatio }
-        let rect = start.cropRect(box)
+        // The drag, the fixed edge and the stored vertical offset all use
+        // top-left coordinates. Convert the existing Core Image crop once.
+        let source = start.cropRect(box)
+        let rect = CGRect(x: source.minX, y: box.minY + (box.maxY - source.maxY),
+                          width: source.width, height: source.height)
         let limitX = left ? rect.maxX - box.minX : box.maxX - rect.minX
         let limitY = top ? rect.maxY - box.minY : box.maxY - rect.minY
-        var w = min(limitX, max(box.width / 8, rect.width * (1 - dx)))
-        var h = min(limitY, max(box.height / 8, rect.height * (1 - dy)))
+        var w = min(limitX, max(min(rect.width, box.width / 8), rect.width * (1 - dx)))
+        var h = min(limitY, max(min(rect.height, box.height / 8), rect.height * (1 - dy)))
         if lockedRatio != nil {
             // Project the drag onto the diagonal. Switching the dominant axis
             // mid-drag used to flip the direction on a diagonal swipe.
@@ -345,6 +351,12 @@ struct MediaAdjustments: Codable, Equatable {
             let factor = min(limitX / rect.width, limitY / rect.height, max(start.zoom / 4, 1 - change))
             w = rect.width * factor
             h = rect.height * factor
+        } else if w < box.width / 4 && h < box.height / 4 {
+            // Don't let the zoom limit enlarge the untouched dimension.
+            if rect.width < box.width / 4 { h = box.height / 4 }
+            else if rect.height < box.height / 4 { w = box.width / 4 }
+            else if w / box.width > h / box.height { w = box.width / 4 }
+            else { h = box.height / 4 }
         }
         ratio = w / h
         zoom = max(1, min(4, box.width / w, box.height / h))

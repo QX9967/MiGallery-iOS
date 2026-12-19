@@ -96,14 +96,16 @@ struct SortingChecks {
         precondition(now.title(.month) == "2026年12月" && now.title(.year) == "2026年")
         precondition(now.title(.day) == "2026年12月9日" && now.title(.flat).isEmpty)
         precondition(now.matches("12月9日") && now.matches("2026/12/09") && !now.matches("2025"))
-        precondition(TimelineMode.day.scaled(by: 0.75).scaled(by: 0.8) == .year)
-        precondition(TimelineMode.year.scaled(by: 1.2).scaled(by: 1.25) == .day)
-        precondition(TimelineMode.month.scaled(by: 1.05) == .month)
-        precondition(TimelineMode.flat.scaled(by: 0.8) == .flat)
-        precondition(TimelineMode.day.previewScale(1) == 1)
-        precondition((1.01...1.10).contains(TimelineMode.day.previewScale(1.8)))
-        precondition((0.90...0.99).contains(TimelineMode.year.previewScale(0.5)))
-        precondition(TimelineMode.month.previewScale(1.5) > TimelineMode.day.previewScale(1.5))
+        let sizes = (0...100).map { ThumbnailZoom(0.2 + Double($0) / 2500) }
+        precondition(Set(sizes.map { $0.side(in: 402) }).count == 101)
+        precondition(ThumbnailZoom(0.25).columns == 4 && ThumbnailZoom(0.26).columns == 3)
+        precondition(ThumbnailZoom(0.23).fraction == 0.23)
+        precondition(ThumbnailZoom(0.23).overshoot == 1)
+        precondition(ThumbnailZoom(0.9).overshoot > 1 && ThumbnailZoom(0.9).fraction == 0.5)
+        precondition(ThumbnailZoom(0.05).overshoot < 1 && ThumbnailZoom(0.05).columns == 9)
+        for size in sizes {
+            precondition((size.side(in: 402) + ThumbnailZoom.gap) * Double(size.columns) <= 403.50001)
+        }
         var selection: Set<String> = ["a", "c"]
         selection.toggleGroup(["a", "b"])
         precondition(selection == ["a", "b", "c"])
@@ -118,6 +120,18 @@ struct SortingChecks {
                 crop.resizeCorner(in: sourceBox, left: left, top: top, dx: 0.25, dy: 0.5, initial: MediaAdjustments())
                 let rect = crop.cropRect(sourceBox)
                 precondition(rect == CGRect(x: left ? 200 : 0, y: top ? 0 : 300, width: 600, height: 300))
+                let first = crop
+                crop.resizeCorner(in: sourceBox, left: left, top: top, dx: -0.125, dy: -0.5, initial: first)
+                let second = crop.cropRect(sourceBox)
+                precondition(abs(second.minX - (left ? 125 : 0)) < 0.001)
+                precondition(abs(second.minY - (top ? 0 : 150)) < 0.001)
+                precondition(abs(second.width - 675) < 0.001 && abs(second.height - 450) < 0.001)
+                let enlarged = crop
+                crop.resizeCorner(in: sourceBox, left: !left, top: !top, dx: 0.2, dy: 0.2, initial: enlarged)
+                let third = crop.cropRect(sourceBox)
+                precondition(abs(third.minX - (left ? 125 : 135)) < 0.001)
+                precondition(abs(third.minY - (top ? 90 : 150)) < 0.001)
+                precondition(abs(third.height - 360) < 0.001)
             }
         }
         var pinch = MediaAdjustments()
@@ -138,6 +152,12 @@ struct SortingChecks {
         precondition(abs(square.width - square.height) < 0.001)
         precondition(abs(square.maxX - start.cropRect(sourceBox).maxX) < 0.001)
         precondition(abs(square.maxY - start.cropRect(sourceBox).maxY) < 0.001)
+        let previous = fixed
+        fixed.resizeCorner(in: sourceBox, left: true, top: false, dx: -0.1, dy: -0.1,
+                           initial: previous, lockedRatio: 1)
+        let expanded = fixed.cropRect(sourceBox)
+        precondition(expanded.width > square.width && abs(expanded.maxY - square.maxY) < 0.001)
+        precondition(abs(expanded.maxX - square.maxX) < 0.001)
         fixed.turns = 3
         fixed.rotation = -15
         fixed.keystoneX = 0.2

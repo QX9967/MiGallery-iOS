@@ -68,24 +68,3 @@ struct AlbumPicker: View {
         .edgeBack(enabled: !working) { dismiss() }
     }
 }
-
-struct ConfirmDelete: ViewModifier {
-    @EnvironmentObject private var library: Library
-    @Binding var batch: AssetBatch?
-    var onSuccess: ([String]) -> Void
-
-    func body(content: Content) -> some View {
-        content.alert("从系统图库删除 \(batch?.ids.count ?? 0) 项？", isPresented: Binding(
-            get: { batch != nil }, set: { if !$0 { batch = nil } }
-        ), presenting: batch) { request in
-            Button("删除", role: .destructive) {
-                Task {
-                    if await library.apply(request.ids, to: .delete) { onSuccess(request.ids) }
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("将删除本次选中的原件，包括已收藏的项目。开启 iCloud 照片时，删除会同步到其他设备。")
-        }
-    }
-}

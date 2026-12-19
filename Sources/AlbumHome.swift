@@ -71,6 +71,22 @@ struct AlbumHome: View {
                             }
                         }
                     }
+                    Text("更多").font(.system(size: 19, weight: .medium))
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.leading, 8).padding(.top, 26).padding(.bottom, 12)
+                    Button { openPage(.recent) } label: {
+                        HStack(spacing: 16) {
+                            Image(systemName: "trash").font(.system(size: 18)).frame(width: 24)
+                            Text("最近删除").font(.system(size: 16, weight: .medium))
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 16).frame(minHeight: 58)
+                        .background(card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("最近删除")
                 }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 110)
             }
             .onPreferenceChange(ThumbnailRects.self) { thumbnails.frames = $0 }

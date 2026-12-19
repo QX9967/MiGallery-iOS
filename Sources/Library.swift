@@ -157,7 +157,7 @@ final class Library: ObservableObject {
         await refresh()
     }
 
-    // Confirm against the exact IDs shown for review. Never expand the batch during a write.
+    // Only submit the IDs captured when the user tapped. PhotoKit owns confirmation.
     func apply(_ ids: [String], to target: Destination) async -> Bool {
         guard !saving, !loading, allowed, ids.allSatisfy({ snapshot.byID[$0] != nil }),
               !ids.isEmpty, Set(ids).count == ids.count else {
@@ -202,6 +202,11 @@ final class Library: ObservableObject {
             return true
         } catch {
             saving = false
+            let failure = error as NSError
+            if (failure.domain == PHPhotosErrorDomain && failure.code == PHPhotosError.Code.userCancelled.rawValue)
+                || (failure.domain == NSCocoaErrorDomain && failure.code == NSUserCancelledError) {
+                return false
+            }
             message = "操作未完成。\n" + error.localizedDescription
             return false
         }

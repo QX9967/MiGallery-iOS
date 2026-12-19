@@ -34,7 +34,6 @@ struct GalleryMore: View {
         Menu {
             Button("地图相册") { open(.map) }
             Button("释放空间") { open(.storage) }
-            Button("最近删除") { open(.recent) }
             Button("设置") { open(.settings) }
         } label: { MoreIcon() }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize()

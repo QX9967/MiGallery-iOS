@@ -125,7 +125,6 @@ struct Gallery: View {
     @State private var query = ""
     @State private var scenes = SceneResults()
     @State private var indexedTerm = ""
-    @State private var deletion: AssetBatch?
     @State private var feedback = 0
     @Environment(\.scenePhase) private var phase
     @FocusState private var focused: Bool
@@ -134,7 +133,12 @@ struct Gallery: View {
     @State private var selection = Set<String>()
     @EnvironmentObject private var viewer: PreviewPresenter
     @State private var thumbnails = ThumbnailLocations()
-    @State private var pinchScale: CGFloat = 1
+    @AppStorage("thumbnailFraction") private var savedFraction = 0.0
+    @State private var gridWidth: CGFloat = 0
+    @State private var pinchFraction: Double?
+    @State private var pinchTarget: String?
+    private var baseFraction: Double { savedFraction > 0 ? savedFraction : 1 / Double(mode.columns) }
+    private var zoom: ThumbnailZoom { ThumbnailZoom(pinchFraction ?? baseFraction) }
     @State private var pinchOrigin = UnitPoint.center
     @GestureState private var magnifying = false
     @State private var tapGuard = PinchTapGuard()
@@ -174,10 +178,6 @@ struct Gallery: View {
         }
         .allowsHitTesting(run == nil && !library.saving)
         .accessibilityHidden(run != nil)
-        .modifier(ConfirmDelete(batch: $deletion) { _ in
-            selection.removeAll()
-            selecting = false
-        })
         .onChange(of: run?.id) { _, id in
             if id == nil && selecting { selection.formIntersection(filtered.map(\.id)) }
         }
@@ -192,7 +192,6 @@ struct Gallery: View {
             timelineCache = TimelineCache()
             creating = false
             sharing = false
-            deletion = nil
             selection.removeAll()
             selecting = false
             adding = nil
@@ -387,6 +386,10 @@ struct Gallery: View {
         let data = projection
         let items = data.items
         let groups = data.groups
+        let layout = zoom
+        let columns = gridWidth > 0
+            ? Array(repeating: GridItem(.fixed(layout.side(in: gridWidth)), spacing: ThumbnailZoom.gap), count: layout.columns)
+            : GridLayout.columns(layout.columns, gap: ThumbnailZoom.gap)
         return VStack(spacing: 0) {
             if page == nil || selecting || searching { header(items) }
             searchStatus
@@ -414,11 +417,13 @@ struct Gallery: View {
                     LazyVStack(spacing: 0) {
                         ForEach(groups) { group in
                             if mode != .flat || selecting { groupHeader(group) }
-                            LazyVGrid(columns: GridLayout.columns(mode.columns, gap: 1.5), spacing: 1.5) {
+                            LazyVGrid(columns: columns, spacing: ThumbnailZoom.gap) {
                                 ForEach(group.photos) { photo in
-                                    tile(photo, in: group)
+                                    tile(photo, in: group, dense: layout.columns > 4)
                                 }
                             }
+                            .frame(maxWidth: .infinity)
+                            .animation(reduced ? nil : .easeOut(duration: 0.14), value: layout.columns)
                         }
                     }
                     .coordinateSpace(name: gridSpace)
@@ -441,6 +446,7 @@ struct Gallery: View {
                     GeometryReader { geometry in
                         Color.clear.onChange(of: geometry.frame(in: .global), initial: true) { _, frame in
                             thumbnails.viewport = frame
+                            gridWidth = geometry.size.width
                         }
                     }
                 }
@@ -460,35 +466,26 @@ struct Gallery: View {
                 .scrollDismissesKeyboard(.immediately)
                 .scrollIndicators(.hidden)
                 .refreshable { await library.refresh() }
-                .scaleEffect(reduced ? 1 : pinchScale, anchor: pinchOrigin)
+                .scaleEffect(reduced ? 1 : layout.overshoot, anchor: pinchOrigin)
                 .clipped()
                 .contentShape(Rectangle())
                 .simultaneousGesture(MagnifyGesture(minimumScaleDelta: 0)
                     .updating($magnifying) { _, active, _ in active = true }
                     .onChanged { value in
-                        tapGuard.active = true
-                        pinchOrigin = value.startAnchor
-                        pinchScale = mode.previewScale(value.magnification)
+                        if !tapGuard.active {
+                            pinchOrigin = value.startAnchor
+                            pinchTarget = thumbnails.nearest(to: value.startAnchor)
+                            tapGuard.active = true
+                        }
+                        pinchFraction = baseFraction * value.magnification
                     }
                     .onEnded { value in
-                        let next = mode.scaled(by: value.magnification)
-                        let focus = thumbnails.nearest(to: value.startAnchor)
-                        endPinch()
-                        if mode != next {
-                            withAnimation(animation) { mode = next }
-                            if let focus {
-                                Task { @MainActor in
-                                    await Task.yield()
-                                    if thumbnails.visible(focus) == nil {
-                                        proxy.scrollTo(focus, anchor: .center)
-                                    }
-                                }
-                            }
-                        }
+                        endPinch(proxy, fraction: baseFraction * value.magnification)
                     })
                 .onChange(of: magnifying) { _, active in
-                    if !active && tapGuard.active { endPinch() }
+                    if !active && tapGuard.active { endPinch(proxy, fraction: zoom.fraction) }
                 }
+                .onChange(of: mode) { _, _ in savedFraction = 0 }
                 .onChange(of: filter.rawValue + String(byAddition)) { _, _ in
                     if let first = groups.first { proxy.scrollTo(first.id, anchor: .top) }
                 }
@@ -496,9 +493,19 @@ struct Gallery: View {
         }
     }
 
-    private func endPinch() {
+    private func endPinch(_ proxy: ScrollViewProxy, fraction: Double) {
+        guard tapGuard.active else { return }
         tapGuard.finish()
-        withAnimation(reduced ? nil : .spring(duration: 0.31, bounce: 0.17)) { pinchScale = 1 }
+        // Persist the exact in-range size. Only the elastic overshoot returns.
+        let target = pinchTarget
+        pinchTarget = nil
+        withAnimation(reduced ? nil : .spring(duration: 0.28, bounce: 0.14)) {
+            savedFraction = ThumbnailZoom(fraction).fraction
+            pinchFraction = nil
+        }
+        if let target, thumbnails.visible(target) == nil {
+            withAnimation(animation) { proxy.scrollTo(target, anchor: .center) }
+        }
     }
 
     private var pageTitle: String {
@@ -589,9 +596,9 @@ struct Gallery: View {
         }.padding(.horizontal, 25).frame(minHeight: 48)
     }
 
-    private func tile(_ photo: Photo, in group: PhotoGroup) -> some View {
+    private func tile(_ photo: Photo, in group: PhotoGroup, dense: Bool) -> some View {
         BadgedTile(photo: photo,
-                   selected: selecting ? selection.contains(photo.id) : nil, dense: mode.columns > 4)
+                   selected: selecting ? selection.contains(photo.id) : nil, dense: dense)
             .modifier(TileInteraction(selecting: selecting, tap: {
                 guard tapGuard.acceptsTap, motion.acceptsTap else { return }
                 focused = false
@@ -620,7 +627,7 @@ struct Gallery: View {
             .accessibilityAddTraits(selection.contains(photo.id) ? [.isButton, .isSelected] : .isButton)
             .overlay(alignment: .bottomTrailing) {
                 if selecting {
-                    let side: CGFloat = mode.columns > 4 ? 30 : 40
+                    let side: CGFloat = dense ? 30 : 40
                     Button {
                         guard tapGuard.acceptsTap else { return }
                         withAnimation(animation) { selection.toggleGroup([photo.id]) }
@@ -637,7 +644,14 @@ struct Gallery: View {
             action("分享", icon: "square.and.arrow.up") { sharing = true }
             action("创作", icon: "wand.and.stars") { creating = true }
             action("添加到", icon: "plus.circle") { addToAlbum() }
-            action("删除", icon: "trash") { deletion = AssetBatch(Array(selection)) }
+            action("删除", icon: "trash") {
+                let ids = Array(selection)
+                Task {
+                    guard await library.apply(ids, to: .delete) else { return }
+                    selection.removeAll()
+                    selecting = false
+                }
+            }.disabled(library.loading)
         }
         .disabled(selection.isEmpty).padding(.horizontal, 6)
         .floatingSurface().padding(.horizontal, 24).padding(.bottom, 3)

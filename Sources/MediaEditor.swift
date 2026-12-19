@@ -757,8 +757,8 @@ private extension View {
     }
 }
 
-// Keep the entire image stationary when resizing a corner. Once released,
-// the new crop becomes the fitted viewport, with the unused area masked.
+// Keep the image transform separate from the edit. Resizing the selection
+// must not implicitly zoom the image when a handle is released.
 private struct CropStage: View {
     let image: CGImage
     @Binding var edit: MediaAdjustments
@@ -772,6 +772,33 @@ private struct CropStage: View {
     @GestureState private var magnifying = false
     @State private var pinching = false
     @State private var corner: CGPoint?
+    @State private var placements = [Placement]()
+
+    private struct Placement {
+        let crop: CGRect
+        let bounds: CGRect
+        let focus: CGRect
+    }
+
+    private func remember(_ value: MediaAdjustments) {
+        let placement = Placement(crop: selection(value), bounds: bounds, focus: focus(for: value))
+        placements.append(placement)
+        if placements.count > 60 { placements.removeFirst() }
+    }
+
+    private func focus(for value: MediaAdjustments) -> CGRect {
+        let original = initial ?? edit
+        let before = selection(original)
+        let reference = placements.last { $0.crop == before && $0.bounds == bounds }?.focus ?? before
+        // A handle moves over the stationary source. Pan and pinch do the
+        // opposite, preserving the frame's on-screen size and position.
+        guard corner == nil else { return reference }
+        let after = selection(value)
+        let scale = after.width / before.width
+        return CGRect(x: after.minX + (reference.minX - before.minX) * scale,
+                      y: after.minY + (reference.minY - before.minY) * scale,
+                      width: reference.width * scale, height: reference.height * scale)
+    }
 
     private var bounds: CGRect {
         CGRect(x: 0, y: 0, width: image.width, height: image.height)
@@ -788,7 +815,7 @@ private struct CropStage: View {
         GeometryReader { g in
             let area = CGRect(origin: .zero, size: g.size).insetBy(dx: 23, dy: 22)
             let crop = selection(draft ?? edit)
-            let focus = corner != nil ? selection(initial ?? edit) : crop
+            let focus = focus(for: draft ?? edit)
             let scale = max(0.001, min(area.width / focus.width, area.height / focus.height))
             let x = area.midX - focus.midX * scale
             let y = area.midY - focus.midY * scale
@@ -798,7 +825,7 @@ private struct CropStage: View {
                 Image(decorative: image, scale: 1).resizable()
                     .frame(width: bounds.width * scale, height: bounds.height * scale)
                     .offset(x: x, y: y)
-                Color(white: 0.95).opacity(interacting ? 0.46 : 1)
+                Color(white: 0.95).opacity(interacting ? 0.46 : 0.76)
                     .mask {
                         Rectangle().overlay(alignment: .topLeading) {
                             Rectangle().frame(width: frame.width, height: frame.height)
@@ -851,9 +878,12 @@ private struct CropStage: View {
                 .onChanged { gesture in
                     if !pinching {
                         pinching = true
-                        corner = nil
                         begin()
-                        initial = draft ?? edit
+                        if let draft {
+                            remember(draft)
+                            initial = draft
+                        }
+                        corner = nil
                     }
                     guard var next = initial else { return }
                     let point = gesture.startLocation
@@ -878,15 +908,16 @@ private struct CropStage: View {
         guard initial != nil else { return }
         // Commit only once. Gesture updates redraw the mask locally without
         // rebuilding the editor, updating its history or rendering the image.
-        if let draft { edit = draft }
+        if let draft {
+            remember(draft)
+            edit = draft
+        }
         draft = nil
         pinching = false
         track(false)
-        withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
-            initial = nil
-            corner = nil
-            interacting = false
-        }
+        initial = nil
+        corner = nil
+        withAnimation(reduced ? nil : .easeOut(duration: 0.16)) { interacting = false }
     }
 }
 
