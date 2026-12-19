@@ -42,7 +42,7 @@ struct Review: View {
             } else {
                 Text("点照片看大图，点减号移出列表").font(.footnote).foregroundStyle(.secondary).padding(.bottom, 12)
                 ScrollView {
-                    LazyVGrid(columns: GridLayout.columns, spacing: 2) {
+                    LazyVGrid(columns: GridLayout.columns(3), spacing: 2) {
                         ForEach(photos) { photo in
                             Button { zoom = photo } label: { BadgedTile(photo: photo, mark: nil) }
                                 .buttonStyle(.plain)
@@ -62,7 +62,7 @@ struct Review: View {
                         Text("开启 iCloud 照片后，删除会同步到其他设备。")
                             .font(.footnote).foregroundStyle(.secondary)
                         Button(role: .destructive) { batch = ids; confirm = true } label: {
-                            Label("从系统图库删除 \(ids.count) 张", systemImage: "trash").frame(maxWidth: .infinity)
+                            Label("从系统图库删除 \(ids.count) 项", systemImage: "trash").frame(maxWidth: .infinity)
                         }.buttonStyle(.borderedProminent).controlSize(.large)
                     }.padding()
                 } else {
@@ -94,18 +94,18 @@ struct Review: View {
         .alert("清空标记？", isPresented: $clear) {
             Button("仅清空标记") { library.choices.set(ids, to: nil) }
             Button("取消", role: .cancel) {}
-        } message: { Text("照片会保留在系统图库中。") }
-        .alert("确认从图库删除 \(batch.count) 张照片？", isPresented: $confirm) {
+        } message: { Text("照片和视频会保留在系统图库中。") }
+        .alert("确认从图库删除 \(batch.count) 项？", isPresented: $confirm) {
             Button("继续删除", role: .destructive) { submit(.delete, ids: batch) }
             Button("取消", role: .cancel) {}
-        } message: { Text("这会删除原照片，包括已收藏的照片。开启 iCloud 照片时，其他设备上的副本也会同步删除。") }
+        } message: { Text("这会删除原始照片或视频，包括已收藏的项目。开启 iCloud 照片时，其他设备上的副本也会同步删除。") }
         .alert("请检查", isPresented: Binding(get: { library.message != nil }, set: { if !$0 { library.message = nil } })) {
             Button("知道了", role: .cancel) { library.message = nil }
         } message: { Text(library.message ?? "") }
         .sheet(item: $zoom) { photo in
             VStack {
                 Text(photo.date).font(.headline)
-                Picture(photo: photo, large: true)
+                ZoomPhoto(photo: photo)
                 HStack {
                     Button("移出列表") { library.choices.set([photo.id], to: nil); zoom = nil }
                     Spacer()

@@ -2,6 +2,7 @@ import SwiftUI
 @preconcurrency import Photos
 #if os(iOS)
 import UIKit
+import AVKit
 typealias PhotoImage = UIImage
 #else
 import AppKit
@@ -12,7 +13,7 @@ extension Mark {
     var ink: Color {
         switch self {
         case .keep: return .primary
-        case .collect: return .indigo
+        case .collect: return .blue
         case .discard: return .red
         }
     }
@@ -30,7 +31,7 @@ struct Picture: View {
     var body: some View {
         GeometryReader { g in
             ZStack {
-                Color.secondary.opacity(0.09)
+                Color.secondary.opacity(large ? 0 : 0.09)
                 if let image {
                     #if os(iOS)
                     Image(uiImage: image).resizable().aspectRatio(contentMode: large ? .fit : .fill)
@@ -81,7 +82,7 @@ struct EmptyState: View {
     let detail: String
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: icon).font(.system(size: 22, weight: .semibold)).foregroundStyle(.indigo)
+            Image(systemName: icon).font(.system(size: 22, weight: .semibold)).foregroundStyle(.blue)
             Text(title).font(.headline)
             Text(detail).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }.padding(20)
@@ -120,7 +121,7 @@ struct Deck: View {
             if let id = session.current, let photo = library.snapshot.byID[id] {
                 GeometryReader { proxy in
                     Capsule().fill(.secondary.opacity(0.16)).overlay(alignment: .leading) {
-                        Capsule().fill(.indigo).frame(width: proxy.size.width * CGFloat(session.index + 1) / CGFloat(session.ids.count))
+                        Capsule().fill(.blue).frame(width: proxy.size.width * CGFloat(session.index + 1) / CGFloat(session.ids.count))
                     }
                 }.frame(height: 3).padding(.horizontal)
                 HStack {
@@ -131,6 +132,12 @@ struct Deck: View {
                 Picture(photo: photo, large: true) { loaded in
                     if loaded == session.current { readyID = loaded }
                 }.id(id)
+                    .overlay(alignment: .topLeading) {
+                        if photo.video {
+                            Label(photo.duration, systemImage: "video.fill").font(.caption)
+                                .padding(8).background(.regularMaterial, in: Capsule()).padding()
+                        }
+                    }
                     .overlay {
                         if let intent {
                             Label(intent.rawValue, systemImage: intent.icon).font(.headline)
@@ -155,11 +162,11 @@ struct Deck: View {
                         }.foregroundStyle(mark.ink).disabled(mark != .keep && readyID != id)
                     }
                 }
-                Text("仅做标记，返回图库后统一处理").font(.footnote).foregroundStyle(.secondary)
+                Text("仅做标记，在「影集」里统一处理").font(.footnote).foregroundStyle(.secondary)
             } else {
                 Spacer()
                 EmptyState(icon: "checkmark.circle", title: session.current == nil ? "已筛完这一组" : "照片已不可用",
-                           detail: "返回图库，核对归类和待删除的照片。")
+                           detail: "在「影集」的更多菜单里核对待归类和待删除的照片。")
                 Button("返回图库") { dismiss() }.buttonStyle(.borderedProminent)
                 Spacer()
             }
@@ -171,30 +178,256 @@ struct BadgedTile: View {
     let photo: Photo
     let mark: Mark?
     var selected: Bool? = nil
+    var dense = false
     var body: some View {
         Color.clear.aspectRatio(1, contentMode: .fit)
             .overlay { Picture(photo: photo) }
             .overlay(alignment: .topTrailing) {
-                if let selected {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .symbolRenderingMode(.palette).foregroundStyle(.white, .indigo)
-                        .background(.black.opacity(0.3), in: Circle()).padding(8)
-                } else if let mark {
-                    Image(systemName: mark.icon).font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(mark.ink).frame(width: 28, height: 28)
-                        .background(.regularMaterial, in: Circle()).padding(6)
+                if selected == nil, let mark {
+                    Image(systemName: mark.icon).font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(mark.ink).frame(width: 24, height: 24)
+                        .background(.regularMaterial, in: Circle()).padding(4)
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if photo.favorite {
-                    Image(systemName: "heart.fill").font(.caption).foregroundStyle(.white).shadow(radius: 2).padding(8)
+                HStack(spacing: 4) {
+                    if photo.video {
+                        Image(systemName: "play.circle")
+                        if !dense && selected == nil { Text(photo.duration).font(.system(size: 10, weight: .medium)) }
+                    } else if photo.asset.mediaSubtypes.contains(.photoLive) {
+                        Image(systemName: "livephoto")
+                    }
+                    if photo.favorite && selected == nil && !dense { Image(systemName: "heart.fill") }
+                }.font(.system(size: 13)).foregroundStyle(.white).shadow(radius: 2).padding(6)
+                    .opacity(dense && selected != nil ? 0 : 1)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let selected {
+                    ZStack {
+                        Circle().fill(selected ? Color.blue : Color.black.opacity(0.19))
+                        Circle().strokeBorder(.white, lineWidth: 1.6)
+                        if selected { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.white) }
+                    }.frame(width: 24, height: 24).padding(5)
                 }
             }
-            .overlay { if selected == true { Rectangle().strokeBorder(.indigo, lineWidth: 4) } }
             .contentShape(Rectangle())
     }
 }
 
 struct GridLayout {
-    static let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+    static func columns(_ count: Int, gap: CGFloat = 2) -> [GridItem] {
+        Array(repeating: GridItem(.flexible(minimum: 0), spacing: gap), count: count)
+    }
 }
+
+struct PhotoBrowser: View {
+    @EnvironmentObject private var library: Library
+    @Environment(\.dismiss) private var dismiss
+    @State private var index: Int
+    @State private var sorting: Bool
+    @State private var review: Mark?
+    private let ids: [String]
+
+    init(run: Run) {
+        ids = run.ids
+        _index = State(initialValue: run.previewIndex ?? 0)
+        _sorting = State(initialValue: run.previewIndex == nil)
+    }
+
+    @State private var playing = false
+    @State private var rotated = false
+    @State private var showInfo = false
+    private var current: Photo? { library.snapshot.byID[ids[index]] }
+
+    var body: some View {
+        if sorting {
+            Deck(ids: Array(ids.dropFirst(index)))
+        } else {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                    }.accessibilityLabel("返回")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(current?.day?.title(.day) ?? "日期未知").font(.system(size: 17, weight: .medium))
+                            .lineLimit(1).minimumScaleFactor(0.78)
+                        Text(current?.asset.creationDate?.formatted(date: .omitted, time: .shortened) ?? "")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { playing.toggle() } label: {
+                        Image(systemName: playing ? "pause" : "play").frame(width: 44, height: 44)
+                    }.disabled(ids.count < 2).accessibilityLabel(playing ? "停止幻灯片" : "播放幻灯片")
+                    Button { rotated.toggle() } label: {
+                        Image(systemName: "rotate.left").frame(width: 44, height: 44)
+                    }.accessibilityLabel("旋转预览").disabled(current?.video == true)
+                }.padding(.horizontal, 8).font(.system(size: 20)).buttonStyle(.plain)
+                ZStack(alignment: .topLeading) {
+                    #if os(iOS)
+                    TabView(selection: $index) {
+                        ForEach(ids.indices, id: \.self) { position in
+                            page(position).tag(position)
+                        }
+                    }.tabViewStyle(.page(indexDisplayMode: .never))
+                    #else
+                    page(index)
+                    #endif
+                    HStack {
+                        if current?.asset.mediaSubtypes.contains(.photoLive) == true {
+                            Label("实况照片", systemImage: "livephoto")
+                        }
+                        if let mark = library.choices[ids[index]] {
+                            Label(mark.rawValue, systemImage: mark.icon).foregroundStyle(mark.ink)
+                        }
+                    }.font(.caption).foregroundStyle(.secondary).padding(8)
+                        .background(.thinMaterial, in: Capsule()).padding(16).allowsHitTesting(false)
+                        .opacity(current?.asset.mediaSubtypes.contains(.photoLive) == true || library.choices[ids[index]] != nil ? 1 : 0)
+                }
+                toolbar
+            }.background(.background)
+            .sheet(item: $review) { mark in Review(mark: mark) }
+            .onChange(of: index) { _, _ in rotated = false }
+            .onChange(of: library.loading) { _, loading in
+                if !loading && current == nil { dismiss() }
+            }
+            .task(id: playing) {
+                while playing && !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    index = (index + 1) % ids.count
+                }
+            }
+            .alert("详细信息", isPresented: $showInfo) {
+                Button("好", role: .cancel) {}
+            } message: {
+                if let current {
+                    Text("\(current.date)\n\(current.asset.pixelWidth) × \(current.asset.pixelHeight)\n第 \(index + 1) 项，共 \(ids.count) 项")
+                }
+            }
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 0) {
+            Button { playing = false; sorting = true } label: { tool("筛图", "rectangle.stack") }
+            Button { mark(.collect) } label: { tool("添加到", "plus.circle") }
+            Button { mark(.keep) } label: { tool("保留", library.choices[ids[index]] == .keep ? "checkmark.circle.fill" : "checkmark.circle") }
+            Button { mark(.discard) } label: { tool("删除", "trash") }
+            Menu {
+                Button("详细信息") { playing = false; showInfo = true }
+                Button("待归类") { playing = false; review = .collect }
+                Button("待删除") { playing = false; review = .discard }
+                Button("取消标记") { playing = false; library.choices.set([ids[index]], to: nil) }
+                    .disabled(library.choices[ids[index]] == nil)
+            } label: { tool("更多", "ellipsis.circle") }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
+        }.buttonStyle(.plain).foregroundStyle(.primary)
+            .disabled(current == nil).padding(.horizontal, 7).floatingSurface().padding(.horizontal, 24)
+    }
+
+    private func tool(_ title: String, _ icon: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 21))
+            Text(title).font(.system(size: 11, weight: .medium))
+        }.frame(maxWidth: .infinity, minHeight: 56).contentShape(Rectangle())
+    }
+
+    private func mark(_ mark: Mark) {
+        playing = false
+        let id = ids[index]
+        if mark == .keep && library.choices[id] == .keep { library.choices.set([id], to: nil) }
+        else { library.choices.set([id], to: mark) }
+        if mark != .keep { review = mark }
+    }
+
+    @ViewBuilder private func page(_ position: Int) -> some View {
+        if let photo = library.snapshot.byID[ids[position]] {
+            GeometryReader { proxy in
+                let turn = rotated && position == index
+                ZoomPhoto(photo: photo)
+                    .frame(width: turn ? proxy.size.height : proxy.size.width,
+                           height: turn ? proxy.size.width : proxy.size.height)
+                    .rotationEffect(.degrees(turn ? -90 : 0))
+                    .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+            }
+        } else {
+            ContentUnavailableView("照片已不可用", systemImage: "photo")
+        }
+    }
+}
+
+struct ZoomPhoto: View {
+    let photo: Photo
+    @State private var scale: CGFloat = 1
+    @GestureState private var magnification: CGFloat = 1
+
+    var body: some View {
+        #if os(iOS)
+        if photo.video {
+            VideoPreview(photo: photo).id(photo.id)
+        } else { image }
+        #else
+        image
+        #endif
+    }
+
+    private var image: some View {
+        Picture(photo: photo, large: true)
+            .scaleEffect(min(4, max(1, scale * magnification)))
+            .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            .contentShape(Rectangle())
+            .gesture(MagnifyGesture()
+                .updating($magnification) { value, state, _ in state = value.magnification }
+                .onEnded { scale = min(4, max(1, scale * $0.magnification)) })
+            .onTapGesture(count: 2) { scale = scale == 1 ? 2 : 1 }
+            .onDisappear { scale = 1 }
+    }
+}
+
+#if os(iOS)
+private struct VideoPreview: View {
+    let photo: Photo
+    @State private var player: AVPlayer?
+    @State private var request: PHImageRequestID?
+    @State private var failed = false
+    @State private var token = UUID()
+
+    var body: some View {
+        ZStack {
+            if let player {
+                VideoPlayer(player: player)
+            } else {
+                Picture(photo: photo, large: true)
+                if request != nil {
+                    ProgressView().padding().background(.regularMaterial, in: Circle())
+                } else {
+                    Button(action: play) {
+                        Image(systemName: failed ? "arrow.clockwise" : "play.fill")
+                            .font(.title2).frame(width: 60, height: 60).background(.regularMaterial, in: Circle())
+                    }.accessibilityLabel(failed ? "重新加载视频" : "播放视频")
+                }
+            }
+        }.onDisappear {
+            token = UUID()
+            player?.pause()
+            player = nil
+            if let request { PHImageManager.default().cancelImageRequest(request) }
+            request = nil
+        }
+    }
+
+    private func play() {
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        let key = UUID()
+        token = key
+        request = PHImageManager.default().requestPlayerItem(forVideo: photo.asset, options: options) { item, _ in
+            DispatchQueue.main.async {
+                guard token == key else { return }
+                request = nil
+                guard let item else { failed = true; return }
+                player = AVPlayer(playerItem: item)
+                player?.play()
+            }
+        }
+    }
+}
+#endif

@@ -4,9 +4,14 @@ import SwiftUI
 struct Photo: Identifiable {
     let asset: PHAsset
     let id: String
-    let month: String
+    let day: PhotoDay?
     let screenshot: Bool
     let favorite: Bool
+    var video: Bool { asset.mediaType == .video }
+    var duration: String {
+        let seconds = Int(asset.duration.rounded())
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
     var date: String {
         asset.creationDate?.formatted(.dateTime.year().month().day().hour().minute()) ?? "日期未知"
     }
@@ -16,27 +21,45 @@ struct Snapshot {
     var photos: [Photo] = []
     var byID: [String: Photo] = [:]
     var albums: [PHAssetCollection] = []
+    var visibleAlbums: [PHAssetCollection] = []
+    var albumNames: [String: String] = [:]
+    var albumPhotos: [String: [String]] = [:]
 
     static func read() -> Self {
         var result = Snapshot()
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.includeHiddenAssets = false
-        let assets = PHAsset.fetchAssets(with: .image, options: options)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy年M月"
+        options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d",
+                                        PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        let assets = PHAsset.fetchAssets(with: options)
+        let calendar = Calendar(identifier: .gregorian)
         assets.enumerateObjects { a, _, stop in
             if Task.isCancelled { stop.pointee = true; return }
             let item = Photo(asset: a, id: a.localIdentifier,
-                             month: a.creationDate.map(formatter.string) ?? "日期未知",
-                             screenshot: a.mediaSubtypes.contains(.photoScreenshot), favorite: a.isFavorite)
+                             day: a.creationDate.map { PhotoDay($0, calendar: calendar) },
+                             screenshot: a.mediaSubtypes.contains(.photoScreenshot) || a.mediaSubtypes.contains(.videoScreenRecording),
+                             favorite: a.isFavorite)
             result.photos.append(item)
             result.byID[item.id] = item
         }
         let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
-        albums.enumerateObjects { album, _, _ in
+        albums.enumerateObjects { album, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
             if album.canPerform(.addContent) { result.albums.append(album) }
+            let members = PHAsset.fetchAssets(in: album, options: options)
+            var ids: [String] = []
+            members.enumerateObjects { asset, _, end in
+                if Task.isCancelled { end.pointee = true; return }
+                let id = asset.localIdentifier
+                guard result.byID[id] != nil else { return }
+                ids.append(id)
+                if result.albumNames[id] == nil { result.albumNames[id] = album.localizedTitle }
+            }
+            if !ids.isEmpty {
+                result.visibleAlbums.append(album)
+                result.albumPhotos[album.localIdentifier] = ids
+            }
         }
         return result
     }
@@ -108,12 +131,12 @@ final class Library: ObservableObject {
         }
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         guard assets.count == ids.count else {
-            message = "有照片已不可用，本次没有修改。请刷新后再试。"
+            message = "有项目已不可用，本次没有修改。请刷新后再试。"
             return false
         }
         if case .delete = target {
             for i in 0..<assets.count where !assets.object(at: i).canPerform(.delete) {
-                message = "有照片不允许删除，请移出待删除列表后再试。"
+                message = "有项目不允许删除，请移出待删除列表后再试。"
                 return false
             }
         }

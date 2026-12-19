@@ -39,6 +39,28 @@ struct SortingChecks {
         precondition(restored.matches(ids, .collect))
         restored.set(ids, to: nil)
         precondition(restored.marks.count == 1)
+        let calendar = Calendar(identifier: .gregorian)
+        func day(_ year: Int, _ month: Int, _ day: Int) -> PhotoDay {
+            let date = calendar.date(from: DateComponents(year: year, month: month, day: day))!
+            return PhotoDay(date, calendar: calendar)
+        }
+        let now = day(2026, 12, 9)
+        precondition(day(2025, 12, 9).isAnniversary(of: now))
+        precondition(!now.isAnniversary(of: now))
+        precondition(!day(2025, 11, 9).isAnniversary(of: now))
+        precondition(now.title(.month) == "2026年12月" && now.title(.year) == "2026年")
+        precondition(now.title(.day) == "2026年12月9日" && now.title(.flat).isEmpty)
+        precondition(now.matches("12月9日") && now.matches("2026/12/09") && !now.matches("2025"))
+        precondition(TimelineMode.day.scaled(by: 0.75).scaled(by: 0.8) == .year)
+        precondition(TimelineMode.year.scaled(by: 1.2).scaled(by: 1.25) == .day)
+        precondition(TimelineMode.month.scaled(by: 1.05) == .month)
+        precondition(TimelineMode.flat.scaled(by: 0.8) == .flat)
+        var selection: Set<String> = ["a", "c"]
+        selection.toggleGroup(["a", "b"])
+        precondition(selection == ["a", "b", "c"])
+        selection.toggleGroup(["a", "b"])
+        precondition(selection == ["c"])
+        print("PASS — timeline, date search, memories, pinch, selection")
         print("PASS — swipe, undo, stale/mixed batches, persistence, 10,000 items")
     }
 }

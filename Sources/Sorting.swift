@@ -51,3 +51,64 @@ struct Session {
         state.set([id], to: old)
     }
 }
+
+enum TimelineMode: String, CaseIterable {
+    case day = "日视图", month = "月视图", year = "年视图", flat = "平铺视图"
+
+    var columns: Int {
+        switch self {
+        case .day: return 4
+        case .month: return 5
+        case .year: return 7
+        case .flat: return 3
+        }
+    }
+
+    func scaled(by scale: Double) -> Self {
+        switch (self, scale) {
+        case (.year, 1.15...): return .month
+        case (.month, 1.15...): return .day
+        case (.day, ...0.85): return .month
+        case (.month, ...0.85): return .year
+        default: return self
+        }
+    }
+}
+
+struct PhotoDay: Equatable {
+    let year: Int
+    let month: Int
+    let day: Int
+
+    init(_ date: Date, calendar: Calendar) {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        year = parts.year!
+        month = parts.month!
+        day = parts.day!
+    }
+
+    func isAnniversary(of today: Self) -> Bool {
+        year < today.year && month == today.month && day == today.day
+    }
+
+    func title(_ mode: TimelineMode) -> String {
+        switch mode {
+        case .day: return "\(year)年\(month)月\(day)日"
+        case .month: return "\(year)年\(month)月"
+        case .year: return "\(year)年"
+        case .flat: return ""
+        }
+    }
+
+    func matches(_ query: String) -> Bool {
+        let numeric = String(format: "%04d-%02d-%02d", year, month, day)
+        return title(.day).contains(query) || numeric.contains(query.replacingOccurrences(of: "/", with: "-"))
+    }
+}
+
+extension Set where Element == String {
+    mutating func toggleGroup(_ ids: [String]) {
+        if isSuperset(of: ids) { subtract(ids) }
+        else { formUnion(ids) }
+    }
+}

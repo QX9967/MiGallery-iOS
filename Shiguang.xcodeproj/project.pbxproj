@@ -5,6 +5,16 @@ classes = {
 };
 objectVersion = 56;
 objects = {
+A0000000000000000000001C = {
+isa = "PBXFileReference";
+lastKnownFileType = "sourcecode.swift";
+path = "AlbumHome.swift";
+sourceTree = "<group>";
+};
+A0000000000000000000001D = {
+isa = "PBXBuildFile";
+fileRef = "A0000000000000000000001C";
+};
 A00000000000000000000001 = {
 isa = "PBXFileReference";
 lastKnownFileType = "sourcecode.swift";
@@ -80,7 +90,7 @@ fileRef = "A0000000000000000000000D";
 };
 A0000000000000000000000F = {
 isa = "PBXGroup";
-children = ("A00000000000000000000001","A00000000000000000000003","A00000000000000000000005","A00000000000000000000007","A00000000000000000000009",);
+children = ("A00000000000000000000001","A00000000000000000000003","A00000000000000000000005","A00000000000000000000007","A00000000000000000000009","A0000000000000000000001C",);
 sourceTree = "<group>";
 path = "Sources";
 };
@@ -92,7 +102,7 @@ sourceTree = "<group>";
 A00000000000000000000011 = {
 isa = "PBXSourcesBuildPhase";
 buildActionMask = 2147483647;
-files = ("A00000000000000000000002","A00000000000000000000004","A00000000000000000000006","A00000000000000000000008","A0000000000000000000000A",);
+files = ("A00000000000000000000002","A00000000000000000000004","A00000000000000000000006","A00000000000000000000008","A0000000000000000000000A","A0000000000000000000001D",);
 runOnlyForDeploymentPostprocessing = 0;
 };
 A00000000000000000000012 = {
@@ -152,8 +162,8 @@ MARKETING_VERSION = "0.1";
 CURRENT_PROJECT_VERSION = "1";
 GENERATE_INFOPLIST_FILE = "YES";
 INFOPLIST_KEY_CFBundleDisplayName = "拾光";
-INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于浏览和标记照片，并在你确认后加入相簿或批量删除。";
-INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于将选中的照片加入系统相簿。";
+INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于浏览和标记照片与视频，并在你确认后加入相簿或批量删除。";
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于将选中的照片和视频加入系统相簿。";
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
 INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
 INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait";
@@ -177,8 +187,8 @@ MARKETING_VERSION = "0.1";
 CURRENT_PROJECT_VERSION = "1";
 GENERATE_INFOPLIST_FILE = "YES";
 INFOPLIST_KEY_CFBundleDisplayName = "拾光";
-INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于浏览和标记照片，并在你确认后加入相簿或批量删除。";
-INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于将选中的照片加入系统相簿。";
+INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于浏览和标记照片与视频，并在你确认后加入相簿或批量删除。";
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于将选中的照片和视频加入系统相簿。";
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
 INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
 INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait";
