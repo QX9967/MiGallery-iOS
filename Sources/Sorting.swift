@@ -1,17 +1,25 @@
 import Foundation
+import CoreGraphics
 
 enum Mark: String, Codable, CaseIterable, Identifiable {
-    case collect = "归类", discard = "待删除", keep = "保留"
+    case collect = "归类", keep = "保留"
     var id: Self { self }
     var icon: String {
         switch self {
         case .collect: return "folder.badge.plus"
-        case .discard: return "trash"
         case .keep: return "checkmark"
         }
     }
+}
+
+enum SortAction: String, CaseIterable, Identifiable {
+    case collect = "归类", delete = "删除", keep = "保留"
+    var id: Self { self }
+    var mark: Mark? { Mark(rawValue: rawValue) }
+    var icon: String { mark?.icon ?? "trash" }
+
     static func gesture(x: Double, y: Double) -> Self? {
-        if y < -72 && abs(y) > abs(x) * 1.2 { return .discard }
+        if y < -72 && abs(y) > abs(x) * 1.2 { return .delete }
         if abs(x) > 72 && abs(x) > abs(y) * 1.2 { return x < 0 ? .collect : .keep }
         return nil
     }
@@ -20,6 +28,13 @@ enum Mark: String, Codable, CaseIterable, Identifiable {
 // One decision per asset. Only an explicit, frozen review list can reach PhotoKit.
 struct Decisions: Codable {
     private(set) var marks: [String: Mark] = [:]
+    init() {}
+    // Old versions stored pending deletions as strings. Drop only retired values.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let old = try values.decode([String: String].self, forKey: .marks)
+        marks = old.compactMapValues(Mark.init(rawValue:))
+    }
     subscript(_ id: String) -> Mark? { marks[id] }
     mutating func set(_ ids: [String], to mark: Mark?) {
         for id in ids { marks[id] = mark }
@@ -32,8 +47,16 @@ struct Decisions: Codable {
     }
 }
 
-struct Session {
+struct Deletion {
     let ids: [String]
+    init?(_ ids: [String]) {
+        guard !ids.isEmpty, Set(ids).count == ids.count else { return nil }
+        self.ids = ids
+    }
+}
+
+struct Session {
+    private(set) var ids: [String]
     private(set) var index = 0
     private var history: [(String, Mark?)] = []
     init(_ ids: [String]) { self.ids = ids }
@@ -44,6 +67,9 @@ struct Session {
         history.append((id, state[id]))
         state.set([id], to: mark)
         index += 1
+    }
+    mutating func removed(_ id: String) {
+        if current == id { ids.remove(at: index) }
     }
     mutating func undo(in state: inout Decisions) {
         guard let (id, old) = history.popLast() else { return }
@@ -110,5 +136,86 @@ extension Set where Element == String {
     mutating func toggleGroup(_ ids: [String]) {
         if isSuperset(of: ids) { subtract(ids) }
         else { formUnion(ids) }
+    }
+}
+
+enum PagingAxis {
+    case horizontal, vertical
+
+    static func lock(x: Double, y: Double) -> Self? {
+        guard max(abs(x), abs(y)) >= 9 else { return nil }
+        return abs(y) > abs(x) ? .vertical : .horizontal
+    }
+}
+
+enum PreviewSwipe {
+    case details, close
+    static func resolve(x: Double, y: Double, predictedY: Double) -> Self? {
+        guard abs(y) > abs(x) * 1.5, abs(y) > 32,
+              abs(y) >= 80 || (predictedY * y > 0 && abs(predictedY) > 180) else { return nil }
+        return y > 0 ? .close : .details
+    }
+}
+
+enum SceneWords {
+    // Match whole Vision identifiers, so "海" won't find seafood or a car seat.
+    private static let groups: [([String], [String])] = [
+        (["海","大海","海洋","海边","海景","海水","海岸"], ["ocean","beach","shore","surfing"]),
+        (["沙滩","海滩"], ["beach","shore"]), (["船","轮船"], ["boat","watercraft"]),
+        (["天空","蓝天"], ["sky","cloudy"]), (["晚霞","日落","日出","夕阳"], ["sunset_sunrise"]),
+        (["夜景","星空"], ["night_sky"]), (["山","高山","山景"], ["mountain"]),
+        (["风景","自然"], ["mountain","ocean","sky","forest","lake","river","waterfall"]),
+        (["水","水面"], ["water","water_body","ocean","river","lake"]),
+        (["湖","湖泊"], ["lake"]), (["河","河流"], ["river"]), (["瀑布"], ["waterfall"]),
+        (["雪","雪景"], ["snow"]), (["月亮"], ["moon"]), (["彩虹"], ["rainbow"]),
+        (["花","鲜花","花朵"], ["flower","sunflower"]), (["植物"], ["plant","tree","flower"]),
+        (["树","树林","森林"], ["tree","forest"]), (["动物"], ["animal","cat","dog","bird","fish"]),
+        (["猫","猫咪","小猫"], ["cat"]), (["狗","小狗","狗狗"], ["dog"]), (["宠物"], ["cat","dog"]),
+        (["鸟"], ["bird"]), (["鱼"], ["fish"]), (["海鲜","虾"], ["seafood"]),
+        (["人","人物","人像"], ["people","baby","child"]), (["宝宝","小孩","孩子"], ["baby","child"]),
+        (["食物","美食","吃的"], ["food","cake","fruit","seafood"]), (["水果"], ["fruit"]),
+        (["蛋糕"], ["cake"]), (["咖啡"], ["coffee"]), (["车","汽车"], ["car"]),
+        (["火车"], ["train","train_real"]), (["飞机"], ["airplane"]), (["自行车"], ["bicycle"]),
+        (["建筑","楼房"], ["building","cityscape"]), (["城市"], ["cityscape","street"]),
+        (["桥"], ["bridge"]), (["烟花"], ["fireworks"]), (["文档","文件"], ["document"])
+    ]
+
+    static func acceptedTags(_ observations: [(String, Float)]) -> [String] {
+        // A seascape inside a screenshot can rank below the screenshot and generic water tags.
+        let hasWater = observations.contains { $0.0 == "water_body" && $0.1 >= 0.25 }
+        return observations.filter { name, confidence in
+            confidence >= 0.18 || (hasWater && name == "ocean" && confidence >= 0.12)
+        }.prefix(16).map(\.0)
+    }
+
+    static func labels(for term: String) -> Set<String> {
+        if let group = groups.first(where: { $0.0.contains(term) }) { return Set(group.1) }
+        guard term.first?.isLetter == true, term.allSatisfy({ $0.isASCII }) else { return [] }
+        return [term.lowercased().replacingOccurrences(of: " ", with: "_")]
+    }
+}
+
+struct MediaAdjustments: Codable, Equatable {
+    var ratio = 0.0
+    var zoom = 1.0
+    var horizontal = 0.5
+    var vertical = 0.5
+    var brightness = 0.0
+    var contrast = 1.0
+    var saturation = 1.0
+    var volume = 1.0
+    var coverTime: Double?
+    var start = 0.0
+    var end: Double?
+
+    // Work in upright Core Image coordinates, with the origin at the bottom left.
+    func cropRect(_ extent: CGRect) -> CGRect {
+        guard extent.width > 0, extent.height > 0 else { return .zero }
+        let aspect = ratio > 0 ? ratio : extent.width / extent.height
+        let width = min(extent.width, extent.height * aspect) / max(zoom, 1)
+        let height = min(extent.height, extent.width / aspect) / max(zoom, 1)
+        return CGRect(x: extent.minX + (extent.width - width) * min(1, max(0, horizontal)),
+                      y: extent.minY + (extent.height - height) * (1 - min(1, max(0, vertical))),
+                      width: width, height: height)
     }
 }

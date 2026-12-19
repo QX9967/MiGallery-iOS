@@ -25,7 +25,6 @@ struct AlbumHome: View {
                 Menu {
                     Button("未筛") { openScope(.unseen) }
                     Button("待归类") { review(.collect) }
-                    Button("待删除") { review(.discard) }
                     Button("刷新") { Task { await library.refresh() } }
                 } label: { MoreIcon() }
                     .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize().foregroundStyle(.primary).accessibilityLabel("更多")
@@ -42,13 +41,10 @@ struct AlbumHome: View {
                                 shortcut(scope.rawValue, icon: scope.icon, cover: photos.first, count: photos.count)
                             }
                         }
-                        ForEach([Mark.collect, .discard]) { mark in
-                            let photos = snapshot.photos.filter { library.choices[$0.id] == mark }
-                            if expanded || !photos.isEmpty {
-                                Button { review(mark) } label: {
-                                    shortcut(mark == .collect ? "待归类" : mark.rawValue,
-                                             icon: mark.icon, cover: photos.first, count: photos.count)
-                                }
+                        let pending = snapshot.photos.filter { library.choices[$0.id] == .collect }
+                        if expanded || !pending.isEmpty {
+                            Button { review(.collect) } label: {
+                                shortcut("待归类", icon: Mark.collect.icon, cover: pending.first, count: pending.count)
                             }
                         }
                     }

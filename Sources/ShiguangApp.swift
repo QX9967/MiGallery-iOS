@@ -50,10 +50,16 @@ struct Gallery: View {
     @EnvironmentObject private var library: Library
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var scope = Scope.all
+    @Namespace private var tabSelection
     @State private var albums = false
     @State private var albumID: String?
     @State private var searching = false
     @State private var query = ""
+    @State private var scenes = SceneResults()
+    @State private var indexedTerm = ""
+    @State private var deletion: Deletion?
+    @State private var feedback = 0
+    @Environment(\.scenePhase) private var phase
     @FocusState private var focused: Bool
     @AppStorage("timelineMode") private var mode = TimelineMode.day
     @State private var selecting = false
@@ -68,14 +74,34 @@ struct Gallery: View {
             else { gallery }
         }
         .animation(reduced ? nil : .easeInOut(duration: 0.18), value: selecting)
+        .animation(animation, value: albums)
+        .animation(animation, value: searching)
+        .animation(animation, value: albumID)
+        .animation(animation, value: scope)
+        .animation(animation, value: mode)
+        .sensoryFeedback(.impact(weight: .medium), trigger: feedback)
+        .task(id: searchKey) { await searchImages() }
+        .allowsHitTesting(run == nil && !library.saving)
+        .accessibilityHidden(run != nil)
+        .modifier(ConfirmDelete(batch: $deletion) { _ in
+            selection.removeAll()
+            selecting = false
+        })
+        .overlay {
+            if let run {
+                PhotoBrowser(run: run, selecting: selecting, selection: $selection) {
+                    self.run = nil
+                    if selecting { selection.formIntersection(filtered.map(\.id)) }
+                }
+                .id(run.id)
+                .transition(.opacity)
+            }
+        }
+        .animation(animation, value: run?.id)
         .sheet(item: $review) { mark in Review(mark: mark) }
-        #if os(iOS)
-        .fullScreenCover(item: $run) { PhotoBrowser(run: $0) }
-        #else
-        .sheet(item: $run) { PhotoBrowser(run: $0) }
-        #endif
         .onChange(of: library.status) { _, _ in
             albumID = nil
+            deletion = nil
             selection.removeAll()
             selecting = false
             run = nil
@@ -89,8 +115,8 @@ struct Gallery: View {
 
     private var welcome: some View {
         VStack(spacing: 16) {
-            EmptyState(icon: "photo.stack", title: "拾光 · 整理照片",
-                       detail: "请选择允许访问的照片和视频。滑动只会标记，确认后才会修改图库。整理记录保存在本机。")
+            EmptyState(icon: "photo.stack", title: "相册",
+                       detail: "请选择允许访问的照片和视频。删除前会请你确认。整理记录保存在本机。")
             if library.status == .notDetermined {
                 Button("选择照片和视频") { Task { await library.refresh(request: true) } }
                     .buttonStyle(.borderedProminent).controlSize(.large)
@@ -113,6 +139,56 @@ struct Gallery: View {
     private var albumHome: Bool { albums && albumID == nil }
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private struct SearchKey: Equatable {
+        let term: String
+        let revision: UUID
+        let active: Bool
+    }
+
+    private var searchKey: SearchKey {
+        SearchKey(term: searchTerm, revision: library.snapshot.revision,
+                  active: searching && phase == .active && !selecting && run == nil && review == nil && !library.loading)
+    }
+
+    private func searchImages() async {
+        let key = searchKey
+        let labels = SceneWords.labels(for: key.term)
+        if key.term != indexedTerm || !library.allowed {
+            scenes = SceneResults()
+            indexedTerm = key.term
+        }
+        guard key.active, !labels.isEmpty, library.allowed else { return }
+        do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+        await ImageSearch.shared.run(library.snapshot.photos, labels: labels) { update in
+            guard !Task.isCancelled && key == searchKey else { return }
+            scenes = update
+        }
+    }
+
+    @ViewBuilder private var searchStatus: some View {
+        if searching && !selecting {
+            if searchTerm.isEmpty {
+                HStack {
+                    ForEach(["海", "猫", "花", "日落", "美食"], id: \.self) { word in
+                        Button(word) { query = word; focused = false }
+                            .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(.background, in: Capsule())
+                    }
+                }.font(.subheadline).padding(.vertical, 8)
+            } else if indexedTerm == searchTerm && scenes.total > 0 {
+                HStack {
+                    if scenes.running {
+                        ProgressView().controlSize(.small)
+                        Text("正在本机识别 · \(scenes.scanned) / \(scenes.total)")
+                    } else {
+                        Text("已识别 \(scenes.scanned - scenes.skipped) 张照片")
+                        if scenes.skipped > 0 { Text("跳过 \(scenes.skipped) 张不可用图片") }
+                    }
+                }.font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
+            }
+        }
+    }
+
     private func photos(in category: Scope) -> [Photo] {
         let all = library.snapshot.photos
         switch category {
@@ -129,8 +205,11 @@ struct Gallery: View {
             ?? photos(in: scope)
         let term = searchTerm
         guard !term.isEmpty else { return photos }
+        let dateQuery = term.first?.isNumber == true || "年月日".contains(term)
         return photos.filter { photo in
-            photo.day?.matches(term) == true || (photo.favorite && "收藏".contains(term))
+            (indexedTerm == term && scenes.matches.contains(photo.id))
+                || library.snapshot.albumNames[photo.id]?.localizedCaseInsensitiveContains(term) == true
+                || (dateQuery && photo.day?.matches(term) == true) || (photo.favorite && "收藏".contains(term))
                 || (photo.video && "视频".contains(term)) || (photo.screenshot && "截屏录屏".contains(term))
                 || (library.choices[photo.id]?.rawValue ?? "未筛").contains(term)
         }
@@ -181,12 +260,14 @@ struct Gallery: View {
             } else {
                 timeline
             }
-            if selecting { selectionBar }
-            else if albumID == nil && !searching { tabs }
+            if selecting { selectionBar.transition(.move(edge: .bottom).combined(with: .opacity)) }
+            else if albumID == nil && !searching { tabs.transition(.scale(scale: 0.9).combined(with: .opacity)) }
         }
         .background(Color.galleryCanvas.ignoresSafeArea())
-        .onChange(of: library.loading) { _, _ in
-            selection.formIntersection(library.snapshot.byID.keys)
+        .onChange(of: library.loading) { _, loading in
+            guard !loading, selecting else { return }
+            if run == nil { selection.formIntersection(filtered.map(\.id)) }
+            else { selection.formIntersection(library.snapshot.byID.keys) }
         }
     }
 
@@ -195,6 +276,7 @@ struct Gallery: View {
         let groups = sections(items)
         return VStack(spacing: 0) {
             header(items)
+            searchStatus
             if library.status == .limited {
                 HStack {
                     Text("仅显示已授权的照片")
@@ -209,9 +291,9 @@ struct Gallery: View {
                             .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 25).padding(.vertical, 10)
                     }
-                    if items.isEmpty {
+                    if items.isEmpty && !(searching && scenes.running) {
                         EmptyState(icon: "photo.on.rectangle", title: searching ? "没有匹配的照片" : "暂无照片",
-                                   detail: searching ? "试试日期、截屏或收藏。" : "切换分类或下拉刷新图库。")
+                                   detail: searching ? "试试海、猫、日落、日期或收藏。" : "切换分类或下拉刷新图库。")
                             .padding(.top, 60)
                     }
                     LazyVStack(spacing: 0) {
@@ -271,7 +353,7 @@ struct Gallery: View {
             } else if searching {
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("日期、视频、截屏、收藏或标记", text: $query).focused($focused).textFieldStyle(.plain)
+                    TextField("搜索海、猫或日期", text: $query).focused($focused).textFieldStyle(.plain)
                     if !query.isEmpty {
                         Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .accessibilityLabel("清空搜索")
@@ -310,7 +392,6 @@ struct Gallery: View {
                         .disabled(items.isEmpty)
                     Divider()
                     Button("待归类") { review = .collect }
-                    Button("待删除") { review = .discard }
                 } label: { MoreIcon() }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize().accessibilityLabel("更多")
             }
         }
@@ -347,21 +428,32 @@ struct Gallery: View {
     private func tile(_ photo: Photo, in group: PhotoGroup) -> some View {
         BadgedTile(photo: photo, mark: library.choices[photo.id],
                    selected: selecting ? selection.contains(photo.id) : nil, dense: mode.columns > 4)
-            .onTapGesture {
-                if selecting { selection.toggleGroup([photo.id]) }
-                else if let index = group.photos.firstIndex(where: { $0.id == photo.id }) {
-                    run = Run(ids: group.photos.map(\.id), previewIndex: index)
-                }
-            }
-            .onLongPressGesture {
-                guard !selecting else { return }
+            .modifier(TileInteraction(selecting: selecting, tap: {
                 focused = false
+                let items = selecting ? filtered : group.photos
+                if let index = items.firstIndex(where: { $0.id == photo.id }) {
+                    run = Run(ids: items.map(\.id), previewIndex: index)
+                }
+            }, select: {
+                focused = false
+                if selecting { selection.toggleGroup([photo.id]); return }
                 selection = [photo.id]
+                feedback += 1
                 selecting = true
-            }
-            .accessibilityElement(children: .ignore)
+            }))
             .accessibilityLabel(photo.date + " " + (library.choices[photo.id]?.rawValue ?? "未筛"))
             .accessibilityAddTraits(selection.contains(photo.id) ? [.isButton, .isSelected] : .isButton)
+            .overlay(alignment: .bottomTrailing) {
+                if selecting {
+                    let side: CGFloat = mode.columns > 4 ? 30 : 40
+                    Button {
+                        withAnimation(animation) { selection.toggleGroup([photo.id]) }
+                    } label: {
+                        Color.clear.frame(width: side, height: side).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityLabel(selection.contains(photo.id) ? "取消选择" : "选择")
+                }
+            }
     }
 
     private var selectionBar: some View {
@@ -375,7 +467,7 @@ struct Gallery: View {
                 run = Run(ids: ids)
             }
             action("添加到", icon: "plus.circle") { batch(.collect) }
-            action("删除", icon: "trash") { batch(.discard) }
+            action("删除", icon: "trash") { deletion = Deletion(Array(selection)) }
         }
         .disabled(selection.isEmpty).padding(.horizontal, 6)
         .floatingSurface().padding(.horizontal, 24).padding(.bottom, 3)
@@ -407,7 +499,12 @@ struct Gallery: View {
                     action(isAlbum ? "影集" : "照片", icon: isAlbum ? "sparkles.rectangle.stack" : "photo.fill") {
                         withAnimation(animation) { showAlbums(isAlbum) }
                     }
-                    .background(selected ? Color.primary.opacity(0.07) : .clear, in: Capsule())
+                    .background {
+                        if selected {
+                            Capsule().fill(Color.primary.opacity(0.07))
+                                .matchedGeometryEffect(id: "activeTab", in: tabSelection)
+                        }
+                    }
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }.padding(2).frame(width: 174).floatingSurface()
@@ -485,5 +582,51 @@ private struct DateScrubber: View {
                 }
                 .offset(y: travel * position)
         }.frame(width: 36)
+    }
+}
+
+// Leave touch arbitration to Button and the parent ScrollView. A drag cancels
+// the button press, so it also cancels the timer without waiting for a gesture.
+private struct TileInteraction: ViewModifier {
+    let selecting: Bool
+    let tap: () -> Void
+    let select: () -> Void
+    @State private var handledHold = false
+
+    func body(content: Content) -> some View {
+        Button {
+            if !handledHold { tap() }
+            handledHold = false
+        } label: {
+            content.contentShape(Rectangle())
+        }
+        .buttonStyle(ThumbnailPressStyle(selecting: selecting, handledHold: $handledHold, select: select))
+        .accessibilityAction(named: selecting ? "切换选择" : "选择") { select() }
+    }
+}
+
+private struct ThumbnailPressStyle: ButtonStyle {
+    let selecting: Bool
+    @Binding var handledHold: Bool
+    let select: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    func makeBody(configuration: Configuration) -> some View {
+        let held = configuration.isPressed && !selecting
+        configuration.label
+            .scaleEffect(held && !reduced ? 0.9 : 1)
+            .animation(reduced ? nil : held ? .easeOut(duration: 0.16).delay(0.07) : .snappy(duration: 0.24), value: held)
+            .contentShape(Rectangle())
+            .onChange(of: configuration.isPressed) { _, down in
+                if down { handledHold = false }
+            }
+            .task(id: held) {
+                guard held else { return }
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                guard !Task.isCancelled else { return }
+                // Suppress the button's release action after entering multi-select.
+                handledHold = true
+                select()
+            }
     }
 }

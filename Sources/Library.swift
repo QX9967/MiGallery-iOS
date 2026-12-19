@@ -7,6 +7,7 @@ struct Photo: Identifiable {
     let day: PhotoDay?
     let screenshot: Bool
     let favorite: Bool
+    var live: Bool { asset.mediaSubtypes.contains(.photoLive) }
     var video: Bool { asset.mediaType == .video }
     var duration: String {
         let seconds = Int(asset.duration.rounded())
@@ -18,6 +19,7 @@ struct Photo: Identifiable {
 }
 
 struct Snapshot {
+    let revision = UUID()
     var photos: [Photo] = []
     var byID: [String: Photo] = [:]
     var albums: [PHAssetCollection] = []
@@ -69,7 +71,7 @@ enum Destination {
     case delete
     case create(String)
     case album(PHAssetCollection)
-    var mark: Mark { if case .delete = self { return .discard }; return .collect }
+    var deleting: Bool { if case .delete = self { return true }; return false }
 }
 
 @MainActor
@@ -123,9 +125,25 @@ final class Library: ObservableObject {
         scan = nil
     }
 
+    func toggleFavorite(_ photo: Photo) async {
+        guard allowed, !loading, !saving, photo.asset.canPerform(.properties) else {
+            message = "这项内容暂时无法更改收藏状态。"
+            return
+        }
+        saving = true
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest(for: photo.asset).isFavorite = !photo.favorite
+            }
+        } catch { message = "收藏操作未完成。\n" + error.localizedDescription }
+        saving = false
+        await refresh()
+    }
+
     // Confirm against the exact IDs shown for review. Never expand the batch during a write.
     func apply(_ ids: [String], to target: Destination) async -> Bool {
-        guard !saving, !loading, allowed, choices.matches(ids, target.mark) else {
+        guard !saving, !loading, allowed, ids.allSatisfy({ snapshot.byID[$0] != nil }),
+              target.deleting ? Deletion(ids) != nil : choices.matches(ids, .collect) else {
             message = "列表已变化，请刷新后重新核对。"
             return false
         }
@@ -136,7 +154,7 @@ final class Library: ObservableObject {
         }
         if case .delete = target {
             for i in 0..<assets.count where !assets.object(at: i).canPerform(.delete) {
-                message = "有项目不允许删除，请移出待删除列表后再试。"
+                message = "所选项目中有不允许删除的内容，本次未删除任何项目。"
                 return false
             }
         }
@@ -163,13 +181,13 @@ final class Library: ObservableObject {
             }
             saving = false
             guard flag.submitted else { message = "相簿已变化，请重新选择。"; return false }
-            choices.set(ids, to: target.mark == .collect ? .keep : nil)
+            choices.set(ids, to: target.deleting ? nil : .keep)
             persist()
             await refresh()
             return true
         } catch {
             saving = false
-            message = "操作未完成，已保留原来的标记。\n" + error.localizedDescription
+            message = "操作未完成。\n" + error.localizedDescription
             return false
         }
     }

@@ -17,8 +17,11 @@ test -x "$app/Shiguang"
 /usr/libexec/PlistBuddy -c 'Print :NSPhotoLibraryUsageDescription' "$app/Info.plist"
 mkdir -p "$build_dir/Payload"
 ditto "$app" "$build_dir/Payload/Shiguang.app"
-dest="$PWD/Shiguang-unsigned-$(date +%Y%m%d-%H%M%S).ipa"
-(cd "$build_dir" && /usr/bin/zip -qry "$dest" Payload)
-unzip -tq "$dest"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+mkdir -p "$PWD/IPA"
+dest="$PWD/IPA/MiGallery-iOS-$version-unsigned.ipa"
+(cd "$build_dir" && /usr/bin/zip -qry package.ipa Payload)
+unzip -tq "$build_dir/package.ipa"
+mv -f "$build_dir/package.ipa" "$dest"
 echo "已生成未签名文件 $dest"
 echo '请使用匹配的证书和描述文件签名后再安装。'
