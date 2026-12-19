@@ -10,67 +10,68 @@ struct PhotoBrowser: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     let ids: [String]
     let selecting: Bool
-    let reviewing: Bool
+    let locations: ThumbnailLocations
     let canEdit: Bool
     @Environment(\.colorScheme) private var scheme
     @Binding var selection: Set<String>
     let close: () -> Void
     @State private var index: Int
-    @State private var sorting: Bool
+    @State private var landing: PreviewLanding?
+    @State private var closing = false
+    @State private var adding: AssetBatch?
     @State private var rotated = false
     @State private var playing = false
     @State private var details = false
     @State private var editing: Photo?
-    @State private var review: Mark?
-    @State private var deletion: Deletion?
+    @State private var deletion: AssetBatch?
     @State private var axis: PagingAxis?
     @State private var offset = CGSize.zero
     @GestureState private var dragging = false
     @State private var changingPage = false
+    @State private var returningFromMargin = false
 
-    init(run: Run, selecting: Bool, selection: Binding<Set<String>>, reviewing: Bool = false, close: @escaping () -> Void) {
+    init(run: Run, selecting: Bool, selection: Binding<Set<String>>, locations: ThumbnailLocations, close: @escaping () -> Void) {
         ids = run.ids
         canEdit = !run.memory
         self.selecting = selecting
-        self.reviewing = reviewing
+        self.locations = locations
         _selection = selection
         self.close = close
-        _index = State(initialValue: run.previewIndex ?? 0)
-        _sorting = State(initialValue: run.previewIndex == nil)
+        _index = State(initialValue: run.previewIndex)
     }
 
     private var id: String { ids[index] }
     private var current: Photo? { library.snapshot.byID[id] }
-    private var fade: Double { min(1, max(0, offset.height / 200)) }
+    private var fade: Double { closing ? 1 : min(1, max(0, offset.height / 220)) }
     private var spring: Animation? { reduced ? nil : .snappy(duration: 0.23) }
 
     var body: some View {
-        if sorting {
-            Deck(ids: Array(ids.dropFirst(index)), dismiss: close)
-        } else {
-            GeometryReader { bounds in
-                VStack(spacing: 0) {
-                    header.opacity(max(0, 1 - fade * 1.8))
-                    viewer
-                    if !details { toolbar.opacity(max(0, 1 - fade * 1.8)) }
-                }
-                .frame(width: bounds.size.width, height: details ? bounds.size.height * 0.46 : bounds.size.height)
-                .animation(spring, value: details)
+        GeometryReader { bounds in
+            VStack(spacing: 0) {
+                header.opacity(max(0, 1 - fade * 1.8))
+                viewer
+                if !details { toolbar.opacity(max(0, 1 - fade * 1.8)) }
             }
-            .background { Color.previewCanvas.opacity(1 - fade).ignoresSafeArea() }
-            .contentShape(Rectangle())
-            .environment(\.colorScheme, selecting && current?.video == true ? .dark : scheme)
-            .edgeBack(enabled: !library.saving && !details && editing == nil && review == nil) { close() }
-            .disabled(library.saving)
-            .sheet(isPresented: $details) { if let current { PhotoDetails(photo: current) } }
-            .sheet(item: $review) { Review(mark: $0) }
-            #if os(iOS)
-            .fullScreenCover(item: $editing) { photo in MediaEditor(photo: photo) }
-            #endif
-            .modifier(ConfirmDelete(batch: $deletion) { _ in close() })
-            .onChange(of: library.loading) { _, loading in
-                if !loading && current == nil && !library.saving { close() }
-            }
+            .frame(width: bounds.size.width, height: details ? bounds.size.height * 0.46 : bounds.size.height)
+            .animation(spring, value: details)
+        }
+        .background { Color.previewCanvas.opacity(1 - fade).ignoresSafeArea() }
+        .contentShape(Rectangle())
+        .environment(\.colorScheme, selecting && current?.video == true ? .dark : scheme)
+        .edgeBack(enabled: !library.saving && !details && editing == nil && adding == nil) { close() }
+        .disabled(library.saving || closing)
+        .sheet(isPresented: $details) { if let current { PhotoDetails(photo: current) } }
+        .sheet(item: $adding) { batch in AlbumPicker(batch: batch) }
+        .alert("操作未完成", isPresented: Binding(get: { adding == nil && library.message != nil },
+                                               set: { if !$0 { library.message = nil } })) {
+            Button("知道了", role: .cancel) { library.message = nil }
+        } message: { Text(library.message ?? "") }
+        #if os(iOS)
+        .fullScreenCover(item: $editing) { photo in MediaEditor(photo: photo) }
+        #endif
+        .modifier(ConfirmDelete(batch: $deletion) { _ in close() })
+        .onChange(of: library.loading) { _, loading in
+            if !loading && current == nil && !library.saving { close() }
         }
     }
 
@@ -129,10 +130,15 @@ struct PhotoBrowser: View {
                     media(current)
                         .id(id)
                         .frame(width: rotated ? size.height : size.width, height: rotated ? size.width : size.height)
-                        .rotationEffect(.degrees(rotated ? -90 : 0))
+                        .rotationEffect(.degrees(rotated && landing == nil ? -90 : 0))
                         .position(x: size.width / 2, y: size.height / 2)
-                        .scaleEffect(reduced ? 1 : 1 - fade * 0.16)
-                        .offset(x: offset.width, y: reduced ? 0 : offset.height)
+                        .scaleEffect(landing?.scale ?? (reduced ? 1 : 1 - fade * 0.16))
+                        .mask {
+                            Rectangle().frame(width: landing?.thumbnail.width ?? size.width,
+                                              height: landing?.thumbnail.height ?? size.height)
+                        }
+                        .offset(landing?.offset ?? CGSize(width: offset.width, height: reduced ? 0 : offset.height))
+                        .opacity(closing && landing == nil ? 0 : 1)
                     if current.live {
                         Button { playing.toggle() } label: {
                             Label(playing ? "停止" : "动态照片", systemImage: "livephoto")
@@ -148,9 +154,9 @@ struct PhotoBrowser: View {
             }
             .frame(width: size.width, height: size.height)
             .contentShape(Rectangle())
-            .simultaneousGesture(drag(width: size.width, height: size.height))
+            .simultaneousGesture(drag(viewport: g.frame(in: .global)))
             .onChange(of: dragging) { _, active in
-                if !active && !changingPage && axis != nil { resetDrag() }
+                if !active && !changingPage && !closing && axis != nil { resetDrag() }
             }
             .accessibilityAction(named: "上一项") { changePage(-1) }
             .accessibilityAction(named: "下一项") { changePage(1) }
@@ -166,22 +172,36 @@ struct PhotoBrowser: View {
             }
         } else if photo.video && selecting {
             SelectionMovie(photo: photo, controlsOpacity: max(0, 1 - fade * 1.8))
-        } else { ZoomPhoto(photo: photo) }
+        } else { ZoomPhoto(photo: photo, returning: closing) }
         #else
-        ZoomPhoto(photo: photo)
+        ZoomPhoto(photo: photo, returning: closing)
         #endif
     }
 
     // A single drag owns both axes. A vertical pull never drives a horizontal pager.
-    private func drag(width: CGFloat, height: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .local)
+    private func drag(viewport: CGRect) -> some Gesture {
+        let width = viewport.width
+        let height = viewport.height
+        return DragGesture(minimumDistance: 10, coordinateSpace: .local)
             .updating($dragging) { _, flag, _ in flag = true }
             .onChanged { value in
-                guard !changingPage else { return }
+                guard !changingPage, !closing else { return }
                 if value.startLocation.x <= 24 && value.translation.width > 0 && axis == nil { return }
                 if current?.video == true && value.startLocation.y > height - 84 { return }
                 let v = value.translation
-                if axis == nil { axis = PagingAxis.lock(x: v.width, y: v.height) }
+                if axis == nil {
+                    axis = PagingAxis.lock(x: v.width, y: v.height)
+                    if axis == .horizontal, v.width > 0, let photo = current {
+                        var w = CGFloat(max(1, photo.asset.pixelWidth))
+                        var h = CGFloat(max(1, photo.asset.pixelHeight))
+                        if rotated { swap(&w, &h) }
+                        let scale = min(width / w, height / h)
+                        let frame = CGRect(x: (width - w * scale) / 2, y: (height - h * scale) / 2,
+                                           width: w * scale, height: h * scale)
+                        returningFromMargin = !frame.contains(value.startLocation)
+                    }
+                }
+                if returningFromMargin { return }
                 if axis == .vertical {
                     offset = CGSize(width: 0, height: v.height < 0 ? v.height * 0.3 : v.height)
                 } else if axis == .horizontal {
@@ -189,13 +209,17 @@ struct PhotoBrowser: View {
                     offset = CGSize(width: outside ? v.width * 0.22 : v.width, height: 0)
                 }
             }.onEnded { value in
-                guard !changingPage else { return }
+                guard !changingPage, !closing else { return }
                 let v = value.translation
                 let predicted = value.predictedEndTranslation
+                if returningFromMargin {
+                    if GallerySwipe.direction(v, predicted: predicted) == -1 { returnToGrid(viewport: viewport) }
+                    else { resetDrag() }
+                    return
+                }
                 if axis == .vertical, let action = PreviewSwipe.resolve(x: 0, y: v.height, predictedY: predicted.height) {
                     if action == .close {
-                        axis = nil
-                        close()
+                        returnToGrid(viewport: viewport)
                         return
                     }
                     playing = false
@@ -216,17 +240,39 @@ struct PhotoBrowser: View {
             }
     }
 
+    private func returnToGrid(viewport: CGRect) {
+        axis = nil
+        let target: PreviewLanding?
+        if !reduced, let photo = current, let tile = locations.visible(id) {
+            let pixels = CGSize(width: photo.asset.pixelWidth, height: photo.asset.pixelHeight)
+            target = PreviewLanding(image: pixels, viewer: viewport, thumbnail: tile)
+        } else {
+            target = nil
+        }
+        // Animate the already displayed image from its current drag offset. Only
+        // remove the overlay once the image has reached the grid.
+        let motion = target == nil ? Animation.easeOut(duration: 0.15)
+            : .timingCurve(0.18, 0.78, 0.28, 1, duration: 0.26)
+        withAnimation(motion, completionCriteria: .removed) {
+            closing = true
+            landing = target
+            if target == nil && !reduced { offset.height += 80 }
+        } completion: { close() }
+    }
+
     private func changePage(_ direction: Int) {
         guard ids.indices.contains(index + direction) else { return }
         playing = false
         rotated = false
         offset = .zero
         index += direction
+        locations.focus = ids[index]
         changingPage = false
     }
 
     private func resetDrag() {
         axis = nil
+        returningFromMargin = false
         withAnimation(spring) { offset = .zero }
     }
 
@@ -236,15 +282,10 @@ struct PhotoBrowser: View {
                 if canEdit {
                     Button { playing = false; editing = current } label: { tool("编辑", "slider.horizontal.3") }
                 }
-                if reviewing {
-                    Button { library.choices.set([id], to: nil); close() } label: { tool("移出列表", "minus.circle") }
-                } else {
-                    Button {
-                        playing = false
-                        library.choices.set([id], to: .collect)
-                        review = .collect
-                    } label: { tool("添加到", "plus.circle") }
-                }
+                Button {
+                    playing = false
+                    adding = AssetBatch([id])
+                } label: { tool("添加到", "plus.circle") }
             }
             Button {
                 if let current { Task { await library.toggleFavorite(current) } }
@@ -252,15 +293,9 @@ struct PhotoBrowser: View {
                 let liked = current?.favorite == true
                 tool(liked ? "取消收藏" : "收藏", liked ? "heart.fill" : "heart").foregroundStyle(liked ? Color.red : .primary)
             }.disabled(library.loading)
-            if !selecting && !reviewing {
-                Button { playing = false; deletion = Deletion([id]) } label: { tool("删除", "trash") }
-                Menu {
-                    Button("详细信息") { playing = false; details = true }
-                    Button("从这里筛图") { playing = false; sorting = true }
-                    Button("保留") { library.choices.set([id], to: .keep) }
-                    Button("待归类") { playing = false; review = .collect }
-                    Button("取消标记") { library.choices.set([id], to: nil) }.disabled(library.choices[id] == nil)
-                } label: { tool("更多", "ellipsis.circle") }.menuStyle(.button).menuIndicator(.hidden)
+            if !selecting {
+                Button { playing = false; deletion = AssetBatch([id]) } label: { tool("删除", "trash") }
+                Button { playing = false; details = true } label: { tool("详情", "info.circle") }
             }
         }.buttonStyle(.plain).foregroundStyle(.primary)
             .disabled(current == nil || changingPage)

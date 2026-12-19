@@ -4,15 +4,14 @@ import Photos
 struct AlbumHome: View {
     @EnvironmentObject private var library: Library
     @Environment(\.colorScheme) private var scheme
-    let categories: [(Scope, [Photo])]
+    let categories: [CategoryCard]
     let openScope: (Scope) -> Void
     let openAlbum: (String) -> Void
     let openRun: (Run) -> Void
-    let review: (Mark) -> Void
+    let thumbnails: ThumbnailLocations
     let openPage: (GalleryPage) -> Void
 
     @State private var expanded = false
-    @State private var listMode = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var card: Color { scheme == .dark ? Color(white: 0.14) : .white }
 
@@ -32,36 +31,26 @@ struct AlbumHome: View {
                     }
                     heading("常用", expanded: expanded) { expanded.toggle() }
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 12), count: 2), spacing: 12) {
-                        ForEach(categories.prefix(expanded ? categories.count : 4), id: \.0) { scope, photos in
-                            Button { openScope(scope) } label: {
-                                shortcut(scope.rawValue, icon: scope.icon, cover: photos.first, count: photos.count)
-                            }
-                        }
-                        let pending = snapshot.photos.filter { library.choices[$0.id] == .collect }
-                        if expanded || !pending.isEmpty {
-                            Button { review(.collect) } label: {
-                                shortcut("待归类", icon: Mark.collect.icon, cover: pending.first, count: pending.count)
+                        ForEach(categories.prefix(expanded ? categories.count : 4)) { card in
+                            Button { openScope(card.id) } label: {
+                                shortcut(card.id.rawValue, icon: card.id.icon, cover: card.cover, count: card.count)
                             }
                         }
                     }
+                    heading("相册") { openPage(.allAlbums) }.padding(.top, 9)
                     if snapshot.visibleAlbums.isEmpty {
-                        Text("相册").font(.system(size: 19, weight: .medium)).padding(.top, 32).padding(.bottom, 12)
-                        Text(library.status == .limited ? "仅展示可访问的相册" : "归类时可以新建相册")
+                        Text(library.status == .limited ? "仅展示可访问的相册" : "选择照片后可通过“添加到”新建相册")
                             .font(.subheadline).foregroundStyle(.secondary)
                     } else {
-                        heading("相册", expanded: listMode) { listMode.toggle() }.padding(.top, 9)
-                        LazyVGrid(columns: GridLayout.columns(listMode ? 1 : 3, gap: 12), spacing: 14) {
+                        LazyVGrid(columns: GridLayout.columns(3, gap: 12), spacing: 14) {
                             ForEach(snapshot.visibleAlbums, id: \.localIdentifier) { album in
                                 let ids = snapshot.albumPhotos[album.localIdentifier] ?? []
                                 Button { openAlbum(album.localIdentifier) } label: {
-                                    let layout = listMode ? AnyLayout(HStackLayout(spacing: 12))
-                                        : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-                                    layout {
+                                    VStack(alignment: .leading, spacing: 6) {
                                         if let first = ids.first, let photo = snapshot.byID[first] {
                                             Color.clear.aspectRatio(1, contentMode: .fit)
                                                 .overlay { Picture(photo: photo).id(photo.id) }
-                                                .frame(width: listMode ? 56 : nil)
-                                                .clipShape(RoundedRectangle(cornerRadius: listMode ? 10 : 18))
+                                                .clipShape(RoundedRectangle(cornerRadius: 18))
                                         }
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(album.localizedTitle ?? "未命名相册").font(.subheadline).lineLimit(1)
@@ -74,6 +63,7 @@ struct AlbumHome: View {
                     }
                 }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 110)
             }
+            .onPreferenceChange(ThumbnailRects.self) { thumbnails.frames = $0 }
             .buttonStyle(.plain).scrollIndicators(.hidden).refreshable { await library.refresh() }
         }
     }
@@ -89,10 +79,10 @@ struct AlbumHome: View {
                 }
                 Spacer(minLength: 0)
                 HStack(spacing: 1) {
-                    if let first = items.first { Picture(photo: first).id(first.id) }
+                    if let first = items.first { Picture(photo: first).id(first.id).thumbnailPosition(first.id) }
                     if items.count > 1 {
                         VStack(spacing: 1) {
-                            ForEach(items.dropFirst().prefix(2)) { photo in Picture(photo: photo) }
+                            ForEach(items.dropFirst().prefix(2)) { photo in Picture(photo: photo).thumbnailPosition(photo.id) }
                         }.frame(width: 35)
                     }
                 }.frame(width: 104, height: 70).clipShape(RoundedRectangle(cornerRadius: 12))
@@ -102,17 +92,19 @@ struct AlbumHome: View {
         }
     }
 
-    private func heading(_ title: String, expanded: Bool, toggle: @escaping () -> Void) -> some View {
-        Button {
-            withAnimation(reduced ? nil : .easeInOut(duration: 0.2), toggle)
-        } label: {
-            HStack {
-                Text(title).font(.system(size: 19, weight: .medium))
-                Spacer()
+    private func heading(_ title: String, expanded: Bool? = nil, toggle: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title).font(.system(size: 19, weight: .medium)).accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button {
+                if expanded == nil { toggle() }
+                else { withAnimation(reduced ? nil : .easeInOut(duration: 0.2), toggle) }
+            } label: {
                 Image(systemName: "chevron.right").font(.subheadline.bold()).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-            }.padding(.horizontal, 7).frame(minHeight: 48).contentShape(Rectangle())
-        }.padding(.top, 12)
+                    .rotationEffect(.degrees(expanded == true ? 90 : 0))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel(expanded == nil ? "查看全部分类和相册" : expanded == true ? "收起常用" : "展开常用")
+        }.padding(.leading, 7).frame(minHeight: 48).padding(.top, 12)
     }
 
     private func shortcut(_ title: String, icon: String, cover: Photo?, count: Int) -> some View {
@@ -132,5 +124,48 @@ struct AlbumHome: View {
             Spacer(minLength: 0)
         }
         .padding(6).background(card, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+struct AllAlbums: View {
+    @EnvironmentObject private var library: Library
+    let open: (GalleryPage) -> Void
+
+    var body: some View {
+        let snapshot = library.snapshot
+        List {
+            Section("媒体类型") {
+                ForEach(snapshot.categories) { card in
+                    let category = card.id
+                    Button { open(.category(category)) } label: {
+                        HStack {
+                            Label(category.rawValue, systemImage: category.icon)
+                            Spacer()
+                            Text("\(card.count)").foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }.frame(minHeight: 36).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+            if !snapshot.visibleAlbums.isEmpty {
+                Section("我的相册") {
+                    ForEach(snapshot.visibleAlbums, id: \.localIdentifier) { album in
+                        let ids = snapshot.albumPhotos[album.localIdentifier] ?? []
+                        Button { open(.album(album.localIdentifier)) } label: {
+                            HStack(spacing: 12) {
+                                if let id = ids.first, let photo = snapshot.byID[id] {
+                                    Picture(photo: photo).id(id).frame(width: 50, height: 50)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                                Text(album.localizedTitle ?? "未命名相册")
+                                Spacer()
+                                Text("\(ids.count)").foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+        }.navigationTitle("全部相册").swipeBackOnSpace()
     }
 }

@@ -1,80 +1,12 @@
 import Foundation
 import CoreGraphics
 
-enum Mark: String, Codable, CaseIterable, Identifiable {
-    case collect = "归类", keep = "保留"
-    var id: Self { self }
-    var icon: String {
-        switch self {
-        case .collect: return "folder.badge.plus"
-        case .keep: return "checkmark"
-        }
-    }
-}
-
-enum SortAction: String, CaseIterable, Identifiable {
-    case collect = "归类", delete = "删除", keep = "保留"
-    var id: Self { self }
-    var mark: Mark? { Mark(rawValue: rawValue) }
-    var icon: String { mark?.icon ?? "trash" }
-
-    static func gesture(x: Double, y: Double) -> Self? {
-        if y < -72 && abs(y) > abs(x) * 1.2 { return .delete }
-        if abs(x) > 72 && abs(x) > abs(y) * 1.2 { return x < 0 ? .collect : .keep }
-        return nil
-    }
-}
-
-// One decision per asset. Only an explicit, frozen review list can reach PhotoKit.
-struct Decisions: Codable {
-    private(set) var marks: [String: Mark] = [:]
-    init() {}
-    // Old versions stored pending deletions as strings. Drop only retired values.
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        let old = try values.decode([String: String].self, forKey: .marks)
-        marks = old.compactMapValues(Mark.init(rawValue:))
-    }
-    subscript(_ id: String) -> Mark? { marks[id] }
-    mutating func set(_ ids: [String], to mark: Mark?) {
-        for id in ids { marks[id] = mark }
-    }
-    mutating func prune(to available: Set<String>) {
-        marks = marks.filter { available.contains($0.key) }
-    }
-    func matches(_ ids: [String], _ mark: Mark) -> Bool {
-        !ids.isEmpty && Set(ids).count == ids.count && ids.allSatisfy { marks[$0] == mark }
-    }
-}
-
-struct Deletion {
+struct AssetBatch: Identifiable {
+    let id = UUID()
     let ids: [String]
     init?(_ ids: [String]) {
         guard !ids.isEmpty, Set(ids).count == ids.count else { return nil }
         self.ids = ids
-    }
-}
-
-struct Session {
-    private(set) var ids: [String]
-    private(set) var index = 0
-    private var history: [(String, Mark?)] = []
-    init(_ ids: [String]) { self.ids = ids }
-    var current: String? { index < ids.count ? ids[index] : nil }
-    var canUndo: Bool { !history.isEmpty }
-    mutating func advance(_ mark: Mark, in state: inout Decisions) {
-        guard let id = current else { return }
-        history.append((id, state[id]))
-        state.set([id], to: mark)
-        index += 1
-    }
-    mutating func removed(_ id: String) {
-        if current == id { ids.remove(at: index) }
-    }
-    mutating func undo(in state: inout Decisions) {
-        guard let (id, old) = history.popLast() else { return }
-        index -= 1
-        state.set([id], to: old)
     }
 }
 
@@ -279,5 +211,29 @@ enum ToneStyle: String, CaseIterable, Codable {
         case .cool: return (0.81, 1.01, 1.19)
         case .rose: return (1.17, 0.87, 1.03)
         }
+    }
+}
+
+enum GallerySwipe {
+    static func direction(_ translation: CGSize, predicted: CGSize) -> Int {
+        let dx = translation.width
+        guard abs(dx) > 30, abs(dx) > abs(translation.height) * 1.5,
+              abs(dx) > 85 || (dx * predicted.width > 0 && abs(predicted.width) > 165) else { return 0 }
+        return dx < 0 ? 1 : -1
+    }
+}
+
+struct PreviewLanding {
+    let thumbnail: CGRect
+    let scale: CGFloat
+    let offset: CGSize
+
+    init?(image: CGSize, viewer: CGRect, thumbnail: CGRect) {
+        guard image.width > 0, image.height > 0, !viewer.isEmpty, !thumbnail.isEmpty else { return nil }
+        let fit = min(viewer.width / image.width, viewer.height / image.height)
+        let fill = max(thumbnail.width / image.width, thumbnail.height / image.height)
+        self.thumbnail = thumbnail
+        scale = fill / fit
+        offset = CGSize(width: thumbnail.midX - viewer.midX, height: thumbnail.midY - viewer.midY)
     }
 }

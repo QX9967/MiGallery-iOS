@@ -9,19 +9,9 @@ import AppKit
 typealias PhotoImage = NSImage
 #endif
 
-extension Mark {
-    var ink: Color {
-        switch self {
-        case .keep: return .primary
-        case .collect: return .blue
-        }
-    }
-}
-
 struct Picture: View {
     let photo: Photo
     var large = false
-    var onReady: (String) -> Void = { _ in }
     @State private var image: PhotoImage?
     @State private var failed = false
     @State private var token = UUID()
@@ -80,7 +70,7 @@ struct Picture: View {
             let final = (info?[PHImageResultIsDegradedKey] as? Bool) != true
             DispatchQueue.main.async {
                 guard key == token else { return }
-                if let value { image = value; onReady(photo.id) }
+                if let value { image = value }
                 if final { failed = image == nil }
             }
         }
@@ -100,120 +90,13 @@ struct EmptyState: View {
     }
 }
 
-struct Deck: View {
-    @EnvironmentObject var library: Library
-    let dismiss: () -> Void
-    @State private var deletion: Deletion?
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var session: Session
-    @State private var readyID: String?
-    @GestureState private var offset = CGSize.zero
-    init(ids: [String], dismiss: @escaping () -> Void) {
-        _session = State(initialValue: Session(ids))
-        self.dismiss = dismiss
-    }
-
-    private var intent: SortAction? { guard session.current == readyID else { return nil }; return SortAction.gesture(x: offset.width, y: offset.height) }
-    private func decide(_ m: SortAction) {
-        guard session.current == readyID || m == .keep else { return }
-        guard let mark = m.mark else {
-            if let id = session.current { deletion = Deletion([id]) }
-            return
-        }
-        readyID = nil
-        withAnimation(reduced ? nil : .easeOut(duration: 0.18)) {
-            session.advance(mark, in: &library.choices)
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Button("完成") { dismiss() }.frame(minHeight: 44)
-                Spacer()
-                Text("\(min(session.index + 1, session.ids.count)) / \(session.ids.count)").monospacedDigit()
-                Spacer()
-                Button { readyID = nil; session.undo(in: &library.choices) } label: {
-                    Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
-                }.accessibilityLabel("撤销上一步").disabled(!session.canUndo)
-            }.padding(.horizontal)
-            if let id = session.current, let photo = library.snapshot.byID[id] {
-                GeometryReader { proxy in
-                    Capsule().fill(.secondary.opacity(0.16)).overlay(alignment: .leading) {
-                        Capsule().fill(.blue).frame(width: proxy.size.width * CGFloat(session.index + 1) / CGFloat(session.ids.count))
-                    }
-                }.frame(height: 3).padding(.horizontal)
-                HStack {
-                    if photo.favorite { Image(systemName: "heart.fill").foregroundStyle(.red) }
-                    Text(photo.date)
-                    if let mark = library.choices[id] { Text(mark.rawValue).foregroundStyle(mark.ink) }
-                }.font(.subheadline)
-                Picture(photo: photo, large: true) { loaded in
-                    if loaded == session.current { readyID = loaded }
-                }.id(id)
-                    .overlay(alignment: .topLeading) {
-                        if photo.video {
-                            Label(photo.duration, systemImage: "video.fill").font(.caption)
-                                .padding(8).background(.regularMaterial, in: Capsule()).padding()
-                        }
-                    }
-                    .overlay {
-                        if let intent {
-                            Label(intent.rawValue, systemImage: intent.icon).font(.headline)
-                                .padding(16).background(.regularMaterial, in: Capsule()).foregroundStyle(intent.mark?.ink ?? .red)
-                        }
-                    }
-                    .offset(x: reduced ? 0 : offset.width * 0.38, y: reduced ? 0 : offset.height * 0.38)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 14).updating($offset) { value, state, _ in
-                        if value.startLocation.x > 24 || value.translation.width <= 0 { state = value.translation }
-                    }.onEnded { value in
-                        if value.startLocation.x <= 24 && value.translation.width > 0 { return }
-                        if let m = SortAction.gesture(x: value.translation.width, y: value.translation.height) { decide(m) }
-                    })
-                HStack {
-                    ForEach(SortAction.allCases) { mark in
-                        Button { decide(mark) } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: mark.icon).font(.system(size: 20, weight: .medium))
-                                Text(mark == .collect ? "左滑归类" : mark == .delete ? "上滑删除" : "右滑保留")
-                                    .font(.subheadline.weight(.medium))
-                            }.frame(maxWidth: .infinity, minHeight: 68).contentShape(Rectangle())
-                        }.foregroundStyle(mark.mark?.ink ?? .red).disabled(mark != .keep && readyID != id)
-                    }
-                }
-                Text("归类可稍后处理，上滑删除需确认").font(.footnote).foregroundStyle(.secondary)
-            } else {
-                Spacer()
-                EmptyState(icon: "checkmark.circle", title: session.current == nil ? "已筛完这一组" : "照片已不可用",
-                           detail: "在「影集」中处理待归类的照片。")
-                Button("返回图库") { dismiss() }.buttonStyle(.borderedProminent)
-                Spacer()
-            }
-        }.padding(.vertical, 12).frame(maxWidth: .infinity, maxHeight: .infinity).background(.background, ignoresSafeAreaEdges: .all)
-            .edgeBack(enabled: !library.saving, action: dismiss)
-            .modifier(ConfirmDelete(batch: $deletion) { ids in
-                if let id = ids.first { session.removed(id); readyID = nil }
-            })
-            .disabled(library.saving)
-    }
-}
-
 struct BadgedTile: View {
     let photo: Photo
-    let mark: Mark?
     var selected: Bool? = nil
     var dense = false
     var body: some View {
         Color.clear.aspectRatio(1, contentMode: .fit)
             .overlay { Picture(photo: photo) }
-            .overlay(alignment: .topTrailing) {
-                if selected == nil, let mark {
-                    Image(systemName: mark.icon).font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(mark.ink).frame(width: 24, height: 24)
-                        .background(.regularMaterial, in: Circle()).padding(4)
-                }
-            }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 4) {
                     if photo.video {
@@ -248,6 +131,7 @@ struct GridLayout {
 
 struct ZoomPhoto: View {
     let photo: Photo
+    var returning = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var scale: CGFloat = 1
     @GestureState private var magnification: CGFloat = 1
@@ -264,7 +148,7 @@ struct ZoomPhoto: View {
 
     private var image: some View {
         Picture(photo: photo, large: true)
-            .scaleEffect(min(4, max(1, scale * magnification)))
+            .scaleEffect(returning ? 1 : min(4, max(1, scale * magnification)))
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .contentShape(Rectangle())
             .gesture(MagnifyGesture()

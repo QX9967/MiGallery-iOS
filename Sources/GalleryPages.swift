@@ -3,7 +3,7 @@ import MapKit
 import Photos
 
 enum GalleryPage: Hashable {
-    case category(Scope), album(String), search, map, storage, recent, settings
+    case category(Scope), album(String), allAlbums, search, map, storage, recent, settings
 }
 
 struct GalleryFlow: View {
@@ -17,11 +17,13 @@ struct GalleryFlow: View {
                 .navigationDestination(for: GalleryPage.self) { page in
                     switch page {
                     case .category, .album, .search: Gallery(page: page, openPage: open)
+                    case .allAlbums: AllAlbums(open: open)
                     case .map: GalleryMap()
                     case .storage, .recent, .settings: GalleryTools(page: page, open: open)
                     }
                 }
         }
+        .modifier(PreviewHost())
         .onChange(of: library.status) { _, _ in path.removeAll() }
     }
 }
@@ -63,7 +65,6 @@ private struct GalleryTools: View {
     let open: (GalleryPage) -> Void
     @State private var cacheStatus: String?
     @State private var clearing = false
-    @State private var review: Mark?
 
     var body: some View {
         List {
@@ -72,7 +73,6 @@ private struct GalleryTools: View {
                     Picker("默认视图", selection: $mode) {
                         ForEach(TimelineMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
-                    Button("待归类") { review = .collect }
                     Button("刷新图库") { Task { await library.refresh() } }.disabled(library.loading)
                     #if os(iOS)
                     if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -112,13 +112,14 @@ private struct GalleryTools: View {
             }
         }
         .navigationTitle(page == .storage ? "释放空间" : page == .recent ? "最近删除" : "设置")
-        .sheet(item: $review) { Review(mark: $0) }
+        .swipeBackOnSpace()
     }
 }
 
 private struct GalleryMap: View {
     @EnvironmentObject private var library: Library
-    @State private var run: Run?
+    @EnvironmentObject private var viewer: PreviewPresenter
+    @State private var thumbnails = ThumbnailLocations()
     private struct Place: Identifiable {
         let id: String
         var coordinate: CLLocationCoordinate2D
@@ -136,12 +137,15 @@ private struct GalleryMap: View {
                 Map {
                     ForEach(places) { place in
                         Annotation("", coordinate: place.coordinate) {
-                            Button { run = Run(ids: place.ids, previewIndex: 0) } label: {
+                            Button {
+                                viewer.open(Run(ids: place.ids), from: thumbnails)
+                            } label: {
                                 if let id = place.ids.first, let photo = library.snapshot.byID[id] {
                                     Picture(photo: photo).frame(width: 52, height: 52)
                                         .clipShape(RoundedRectangle(cornerRadius: 10))
                                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white, lineWidth: 2))
                                         .shadow(radius: 3)
+                                        .thumbnailPosition(id)
                                         .overlay(alignment: .bottomTrailing) {
                                             Text("\(place.ids.count)").font(.caption.bold()).padding(3)
                                                 .background(.regularMaterial, in: Capsule())
@@ -166,8 +170,98 @@ private struct GalleryMap: View {
             }.value
             if !Task.isCancelled { places = list; ready = true }
         }
-        .fullScreenCover(item: $run) { item in
-            PhotoBrowser(run: item, selecting: false, selection: .constant([])) { run = nil }
+        .onPreferenceChange(ThumbnailRects.self) { thumbnails.frames = $0 }
+        .swipeBackOnSpace(enabled: places.isEmpty)
+    }
+}
+
+struct ThumbnailRects: PreferenceKey {
+    static let defaultValue = [String: CGRect]()
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newest in newest })
+    }
+}
+
+@Observable final class ThumbnailLocations {
+    @ObservationIgnored var frames = [String: CGRect]()
+    @ObservationIgnored var viewport = CGRect.zero
+    var focus: String?
+
+    func visible(_ id: String) -> CGRect? {
+        guard let frame = frames[id], !frame.isEmpty else { return nil }
+        guard viewport.isEmpty || viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        return frame
+    }
+}
+
+extension View {
+    func thumbnailPosition(_ id: String) -> some View {
+        background {
+            GeometryReader { g in
+                Color.clear.preference(key: ThumbnailRects.self, value: [id: g.frame(in: .global)])
+            }
         }
+    }
+
+    func swipeBackOnSpace(enabled: Bool = true, excluding: ThumbnailLocations? = nil) -> some View {
+        modifier(SpaceBack(enabled: enabled, excluding: excluding))
+    }
+}
+
+private struct SpaceBack: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+    let enabled: Bool
+    let excluding: ThumbnailLocations?
+
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(DragGesture(minimumDistance: 16, coordinateSpace: .global)
+            .onEnded { value in
+                // Leave the leading edge to the navigation controller and media to their gestures.
+                guard enabled, value.startLocation.x > 24,
+                      GallerySwipe.direction(value.translation, predicted: value.predictedEndTranslation) == -1,
+                      excluding?.frames.values.contains(where: { $0.contains(value.startLocation) }) != true else { return }
+                dismiss()
+            }, including: enabled ? .all : .subviews)
+    }
+}
+
+@MainActor
+final class PreviewPresenter: ObservableObject {
+    @Published private(set) var run: Run?
+    private(set) var locations = ThumbnailLocations()
+    private(set) var selection: Binding<Set<String>>?
+    func open(_ request: Run, from locations: ThumbnailLocations, selection: Binding<Set<String>>? = nil) {
+        guard request.ids.indices.contains(request.previewIndex), run == nil else { return }
+        self.locations = locations
+        self.selection = selection
+        run = request
+    }
+    func close() {
+        run = nil
+        selection = nil
+        locations.focus = nil
+    }
+}
+
+// Keep the navigation bar and grid in their original positions during preview.
+struct PreviewHost: ViewModifier {
+    @StateObject private var viewer = PreviewPresenter()
+    @EnvironmentObject private var library: Library
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    func body(content: Content) -> some View {
+        content.environmentObject(viewer)
+            .allowsHitTesting(viewer.run == nil)
+            .accessibilityHidden(viewer.run != nil)
+            .overlay {
+                if let run = viewer.run {
+                    PhotoBrowser(run: run, selecting: viewer.selection != nil,
+                                 selection: viewer.selection ?? .constant([]),
+                                 locations: viewer.locations, close: viewer.close)
+                        .id(run.id)
+                        .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                }
+            }
+            .animation(viewer.run == nil || reduced ? nil : .easeOut(duration: 0.18), value: viewer.run?.id)
+            .onChange(of: library.status) { _, _ in viewer.close() }
     }
 }

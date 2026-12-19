@@ -14,18 +14,22 @@ struct ShiguangApp: App {
                 .task { await library.refresh() }
                 .onChange(of: phase) { _, next in
                     if next == .active { Task { await library.refresh() } }
-                    if next == .background { library.persist() }
                 }
         }
     }
 }
 
 enum Scope: String, CaseIterable {
-    case all = "全部照片", favorites = "收藏", screenshots = "截屏录屏", videos = "视频", unseen = "未筛"
+    case all = "全部照片", favorites = "收藏", screenshots = "截屏录屏", videos = "视频"
+    case live = "实况照片", portrait = "人像", panorama = "全景", slowMotion = "慢动作", timeLapse = "延时摄影"
     var icon: String {
         switch self {
         case .all: return "photo.on.rectangle"
-        case .unseen: return "rectangle.stack"
+        case .live: return "livephoto"
+        case .portrait: return "person.crop.rectangle"
+        case .panorama: return "pano"
+        case .slowMotion: return "slowmo"
+        case .timeLapse: return "timelapse"
         case .screenshots: return "viewfinder"
         case .favorites: return "heart.fill"
         case .videos: return "video.fill"
@@ -36,7 +40,7 @@ enum Scope: String, CaseIterable {
 struct Run: Identifiable {
     let id = UUID()
     let ids: [String]
-    var previewIndex: Int? = nil
+    var previewIndex = 0
     var memory = false
 }
 
@@ -68,15 +72,18 @@ struct Gallery: View {
     @State private var query = ""
     @State private var scenes = SceneResults()
     @State private var indexedTerm = ""
-    @State private var deletion: Deletion?
+    @State private var deletion: AssetBatch?
     @State private var feedback = 0
     @Environment(\.scenePhase) private var phase
     @FocusState private var focused: Bool
     @AppStorage("timelineMode") private var mode = TimelineMode.day
     @State private var selecting = false
     @State private var selection = Set<String>()
-    @State private var run: Run?
-    @State private var review: Mark?
+    @EnvironmentObject private var viewer: PreviewPresenter
+    @State private var thumbnails = ThumbnailLocations()
+    @State private var memories = ThumbnailLocations()
+    @State private var adding: AssetBatch?
+    private var run: Run? { viewer.run }
 
     var body: some View {
         Group {
@@ -85,12 +92,11 @@ struct Gallery: View {
             else { gallery }
         }
         .animation(reduced ? nil : .easeInOut(duration: 0.18), value: selecting)
-        .animation(animation, value: albums)
         .animation(animation, value: filter)
         .animation(animation, value: byAddition)
         .animation(animation, value: mode)
         .sensoryFeedback(.impact(weight: .medium), trigger: feedback)
-        .modifier(PageHeader(secondary: page != nil, covered: run != nil || selecting,
+        .modifier(PageHeader(secondary: page != nil, covered: selecting,
                              searching: searching, menus: { timelineMenus }))
         .onAppear { if searching && !selecting && run == nil { focused = true } }
         .task(id: filter == .camera ? library.snapshot.revision : nil) {
@@ -102,6 +108,8 @@ struct Gallery: View {
             }
         }
         .task(id: searchKey) { await searchImages() }
+        .contentShape(Rectangle())
+        .swipeBackOnSpace(enabled: page != nil && run == nil && !library.saving, excluding: thumbnails)
         .edgeBack(enabled: page != nil && selecting && run == nil && !library.saving) {
             selection.removeAll()
             selecting = false
@@ -113,32 +121,25 @@ struct Gallery: View {
             selection.removeAll()
             selecting = false
         })
-        .overlay {
-            if let run {
-                PhotoBrowser(run: run, selecting: selecting, selection: $selection) {
-                    self.run = nil
-                    if selecting { selection.formIntersection(filtered.map(\.id)) }
-                }
-                .id(run.id)
-                .transition(.opacity)
-            }
+        .onChange(of: run?.id) { _, id in
+            if id == nil && selecting { selection.formIntersection(filtered.map(\.id)) }
         }
-        .animation(animation, value: run?.id)
         .sheet(isPresented: $creating) { CreationSheet(count: selection.count) }
         #if os(iOS)
         .sheet(isPresented: $sharing) { ShareSelection(photos: filtered.filter { selection.contains($0.id) }) }
         #endif
-        .sheet(item: $review) { mark in Review(mark: mark) }
+        .sheet(item: $adding) { batch in
+            AlbumPicker(batch: batch) { selection.removeAll(); selecting = false }
+        }
         .onChange(of: library.status) { _, _ in
             creating = false
             sharing = false
             deletion = nil
             selection.removeAll()
             selecting = false
-            run = nil
-            review = nil
+            adding = nil
         }
-        .alert("整理提示", isPresented: Binding(get: { review == nil && library.message != nil },
+        .alert("操作提示", isPresented: Binding(get: { run == nil && adding == nil && library.message != nil },
                                              set: { if !$0 { library.message = nil } })) {
             Button("知道了") { library.message = nil }
         } message: { Text(library.message ?? "") }
@@ -147,7 +148,7 @@ struct Gallery: View {
     private var welcome: some View {
         VStack(spacing: 16) {
             EmptyState(icon: "photo.stack", title: "相册",
-                       detail: "请选择允许访问的照片和视频。删除前会请你确认。整理记录保存在本机。")
+                       detail: "请选择允许访问的照片和视频。删除前会请你确认。")
             if library.status == .notDetermined {
                 Button("选择照片和视频") { Task { await library.refresh(request: true) } }
                     .buttonStyle(.borderedProminent).controlSize(.large)
@@ -167,7 +168,6 @@ struct Gallery: View {
     }
 
     private var animation: Animation? { reduced ? nil : .easeInOut(duration: 0.2) }
-    private var albumHome: Bool { albums && page == nil }
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private struct SearchKey: Equatable {
@@ -178,7 +178,7 @@ struct Gallery: View {
 
     private var searchKey: SearchKey {
         SearchKey(term: searchTerm, revision: library.snapshot.revision,
-                  active: searching && phase == .active && !selecting && run == nil && review == nil && !library.loading)
+                  active: searching && phase == .active && !selecting && run == nil && adding == nil && !library.loading)
     }
 
     private func searchImages() async {
@@ -220,20 +220,9 @@ struct Gallery: View {
         }
     }
 
-    private func photos(in category: Scope) -> [Photo] {
-        let all = library.snapshot.photos
-        switch category {
-        case .all: return all
-        case .screenshots: return all.filter(\.screenshot)
-        case .favorites: return all.filter(\.favorite)
-        case .videos: return all.filter(\.video)
-        case .unseen: return all.filter { library.choices[$0.id] == nil }
-        }
-    }
-
     private var filtered: [Photo] {
         var photos = albumID.map { (library.snapshot.albumPhotos[$0] ?? []).compactMap { library.snapshot.byID[$0] } }
-            ?? photos(in: scope)
+            ?? library.snapshot.photos(in: scope)
         if byAddition {
             let ids = Set(photos.map(\.id))
             photos = library.snapshot.additionOrder.compactMap { ids.contains($0) ? library.snapshot.byID[$0] : nil }
@@ -251,7 +240,6 @@ struct Gallery: View {
                 || library.snapshot.albumNames[photo.id]?.localizedCaseInsensitiveContains(term) == true
                 || (dateQuery && photo.day?.matches(term) == true) || (photo.favorite && "收藏".contains(term))
                 || (photo.video && "视频".contains(term)) || (photo.screenshot && "截屏录屏".contains(term))
-                || (library.choices[photo.id]?.rawValue ?? "未筛").contains(term)
         }
     }
 
@@ -281,11 +269,15 @@ struct Gallery: View {
 
     private var gallery: some View {
         ZStack(alignment: .bottom) {
-            if albumHome {
-                AlbumHome(categories: Scope.allCases.map { ($0, photos(in: $0)) },
-                          openScope: { openPage(.category($0)) },
-                          openAlbum: { openPage(.album($0)) },
-                          openRun: { run = $0 }, review: { review = $0 }, openPage: openPage)
+            if page == nil {
+                GalleryPager(albums: $albums, enabled: !selecting && run == nil) {
+                    timeline
+                } albumView: {
+                    AlbumHome(categories: library.snapshot.categories,
+                              openScope: { openPage(.category($0)) },
+                              openAlbum: { openPage(.album($0)) },
+                              openRun: { viewer.open($0, from: memories) }, thumbnails: memories, openPage: openPage)
+                }
             } else {
                 timeline
             }
@@ -351,6 +343,20 @@ struct Gallery: View {
                     if !items.isEmpty {
                         Text("\(items.count) 项").font(.footnote).foregroundStyle(.secondary).padding().padding(.bottom, 80)
                     }
+                }
+                .onPreferenceChange(ThumbnailRects.self) { thumbnails.frames = $0 }
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.onChange(of: geometry.frame(in: .global), initial: true) { _, frame in
+                            thumbnails.viewport = frame
+                        }
+                    }
+                }
+                .onChange(of: thumbnails.focus) { _, id in
+                    guard let id, thumbnails.visible(id) == nil else { return }
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { proxy.scrollTo(id, anchor: .center) }
                 }
                 .overlay(alignment: .trailing) {
                     if groups.count > 5 && !selecting {
@@ -444,18 +450,13 @@ struct Gallery: View {
     private func groupHeader(_ group: PhotoGroup) -> some View {
         let ids = group.photos.map(\.id)
         return HStack {
-            Button {
-                if selecting { selection.toggleGroup(ids) }
-                else { run = Run(ids: ids) }
-            } label: {
-                HStack(spacing: 9) {
-                    Text(group.title.isEmpty ? "全部" : group.title).fixedSize()
-                    if !group.albums.isEmpty {
-                        Rectangle().frame(width: 1, height: 15).foregroundStyle(.secondary)
-                        Text(group.albums.joined(separator: "，")).lineLimit(1)
-                    }
-                }.font(.system(size: 16, weight: .medium)).frame(minHeight: 44)
-            }.buttonStyle(.plain).accessibilityHint(selecting ? "切换整组选择" : "筛选这一组")
+            HStack(spacing: 9) {
+                Text(group.title.isEmpty ? "全部" : group.title).fixedSize()
+                if !group.albums.isEmpty {
+                    Rectangle().frame(width: 1, height: 15).foregroundStyle(.secondary)
+                    Text(group.albums.joined(separator: "，")).lineLimit(1)
+                }
+            }.font(.system(size: 16, weight: .medium)).frame(minHeight: 44)
             Spacer()
             if selecting {
                 Button { selection.toggleGroup(ids) } label: {
@@ -468,13 +469,14 @@ struct Gallery: View {
     }
 
     private func tile(_ photo: Photo, in group: PhotoGroup) -> some View {
-        BadgedTile(photo: photo, mark: library.choices[photo.id],
+        BadgedTile(photo: photo,
                    selected: selecting ? selection.contains(photo.id) : nil, dense: mode.columns > 4)
             .modifier(TileInteraction(selecting: selecting, tap: {
                 focused = false
                 let items = selecting ? filtered : group.photos
                 if let index = items.firstIndex(where: { $0.id == photo.id }) {
-                    run = Run(ids: items.map(\.id), previewIndex: index)
+                    viewer.open(Run(ids: items.map(\.id), previewIndex: index), from: thumbnails,
+                                selection: selecting ? $selection : nil)
                 }
             }, select: {
                 focused = false
@@ -490,7 +492,8 @@ struct Gallery: View {
                     }
                 }
             }
-            .accessibilityLabel(photo.date + " " + (library.choices[photo.id]?.rawValue ?? "未筛"))
+            .thumbnailPosition(photo.id)
+            .accessibilityLabel(photo.date)
             .accessibilityAddTraits(selection.contains(photo.id) ? [.isButton, .isSelected] : .isButton)
             .overlay(alignment: .bottomTrailing) {
                 if selecting {
@@ -510,7 +513,7 @@ struct Gallery: View {
             action("分享", icon: "square.and.arrow.up") { sharing = true }
             action("创作", icon: "wand.and.stars") { creating = true }
             action("添加到", icon: "plus.circle") { addToAlbum() }
-            action("删除", icon: "trash") { deletion = Deletion(Array(selection)) }
+            action("删除", icon: "trash") { deletion = AssetBatch(Array(selection)) }
         }
         .disabled(selection.isEmpty).padding(.horizontal, 6)
         .floatingSurface().padding(.horizontal, 24).padding(.bottom, 3)
@@ -519,10 +522,7 @@ struct Gallery: View {
     private func addToAlbum() {
         let valid = selection.filter { library.snapshot.byID[$0] != nil }
         guard !valid.isEmpty else { return }
-        library.choices.set(Array(valid), to: .collect)
-        selecting = false
-        selection.removeAll()
-        review = .collect
+        adding = AssetBatch(Array(valid))
     }
 
     private func action(_ title: String, icon: String, perform: @escaping () -> Void) -> some View {
@@ -689,5 +689,49 @@ private struct PageHeader<Menus: View>: ViewModifier {
         #else
         content
         #endif
+    }
+}
+
+// Both scroll views stay mounted, so a tab change preserves the user's position.
+private struct GalleryPager<Photos: View, Albums: View>: View {
+    @Binding var albums: Bool
+    let enabled: Bool
+    let photos: Photos
+    let albumView: Albums
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @GestureState private var drag: CGFloat = 0
+
+    init(albums: Binding<Bool>, enabled: Bool, @ViewBuilder photos: () -> Photos, @ViewBuilder albumView: () -> Albums) {
+        _albums = albums
+        self.enabled = enabled
+        self.photos = photos()
+        self.albumView = albumView()
+    }
+
+    var body: some View {
+        GeometryReader { bounds in
+            let width = bounds.size.width
+            let offset = (albums ? -width : 0) + (enabled && !reduced ? drag : 0)
+            HStack(spacing: 0) {
+                photos.frame(width: width, height: bounds.size.height)
+                    .allowsHitTesting(!albums).accessibilityHidden(albums)
+                albumView.frame(width: width, height: bounds.size.height)
+                    .allowsHitTesting(albums).accessibilityHidden(!albums)
+            }
+            .offset(x: offset)
+            .animation(reduced || drag != 0 ? nil : .snappy(duration: 0.25), value: offset)
+            .frame(width: width, height: bounds.size.height, alignment: .leading)
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                .updating($drag) { value, state, _ in
+                    let v = value.translation
+                    guard enabled, abs(v.width) > abs(v.height) * 1.5 else { return }
+                    state = albums ? min(width, max(0, v.width)) : max(-width, min(0, v.width))
+                }.onEnded { value in
+                    guard enabled else { return }
+                    let direction = GallerySwipe.direction(value.translation, predicted: value.predictedEndTranslation)
+                    if direction != 0 { albums = direction > 0 }
+                }, including: enabled ? .all : .subviews)
+        }
     }
 }

@@ -20,7 +20,14 @@ struct Photo: Identifiable {
     }
 }
 
+struct CategoryCard: Identifiable {
+    let id: Scope
+    let cover: Photo?
+    let count: Int
+}
+
 struct Snapshot {
+    var categories: [CategoryCard] = []
     let revision = UUID()
     var photos: [Photo] = []
     var byID: [String: Photo] = [:]
@@ -95,6 +102,7 @@ struct Snapshot {
                 result.albumPhotos[album.localIdentifier] = ids
             }
         }
+        result.prepareCategories()
         return result
     }
 }
@@ -103,7 +111,6 @@ enum Destination {
     case delete
     case create(String)
     case album(PHAssetCollection)
-    var deleting: Bool { if case .delete = self { return true }; return false }
 }
 
 @MainActor
@@ -113,31 +120,9 @@ final class Library: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var saving = false
     @Published var message: String?
-    @Published var choices: Decisions {
-        didSet {
-            pendingSave?.cancel()
-            pendingSave = Task {
-                try? await Task.sleep(for: .milliseconds(300))
-                if !Task.isCancelled { persist() }
-            }
-        }
-    }
-    private var pendingSave: Task<Void, Never>?
     private var scan: Task<Snapshot, Never>?
     private var generation = 0
-    private let file = URL.applicationSupportDirectory.appending(path: "decisions-v1.json")
     var allowed: Bool { status == .authorized || status == .limited }
-    init() {
-        choices = (try? JSONDecoder().decode(Decisions.self, from: Data(contentsOf: file))) ?? Decisions()
-    }
-
-    func persist() {
-        do {
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(choices).write(to: file, options: .atomic)
-        } catch { message = "整理记录保存失败，请检查手机储存空间。" }
-    }
-
     func refresh(request: Bool = false) async {
         guard !saving else { return }
         if request { _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
@@ -152,7 +137,6 @@ final class Library: ObservableObject {
         let fresh = await job.value
         guard version == generation else { return }
         snapshot = fresh
-        if status == .authorized { choices.prune(to: Set(fresh.byID.keys)) }
         loading = false
         scan = nil
     }
@@ -175,7 +159,7 @@ final class Library: ObservableObject {
     // Confirm against the exact IDs shown for review. Never expand the batch during a write.
     func apply(_ ids: [String], to target: Destination) async -> Bool {
         guard !saving, !loading, allowed, ids.allSatisfy({ snapshot.byID[$0] != nil }),
-              target.deleting ? Deletion(ids) != nil : choices.matches(ids, .collect) else {
+              !ids.isEmpty, Set(ids).count == ids.count else {
             message = "列表已变化，请刷新后重新核对。"
             return false
         }
@@ -213,14 +197,38 @@ final class Library: ObservableObject {
             }
             saving = false
             guard flag.submitted else { message = "相簿已变化，请重新选择。"; return false }
-            choices.set(ids, to: target.deleting ? nil : .keep)
-            persist()
             await refresh()
             return true
         } catch {
             saving = false
             message = "操作未完成。\n" + error.localizedDescription
             return false
+        }
+    }
+}
+
+extension Snapshot {
+    // The two tabs share this snapshot. Compute counts once during refresh,
+    // not for every preview dismissal or every change to the selection.
+    mutating func prepareCategories() {
+        let cards = Scope.allCases.map { category in
+            let items = photos(in: category)
+            return CategoryCard(id: category, cover: items.first, count: items.count)
+        }
+        categories = cards
+    }
+
+    func photos(in category: Scope) -> [Photo] {
+        switch category {
+        case .all: return photos
+        case .screenshots: return photos.filter(\.screenshot)
+        case .favorites: return photos.filter(\.favorite)
+        case .videos: return photos.filter(\.video)
+        case .live: return photos.filter(\.live)
+        case .portrait: return photos.filter { $0.asset.mediaSubtypes.contains(.photoDepthEffect) }
+        case .panorama: return photos.filter { $0.asset.mediaSubtypes.contains(.photoPanorama) }
+        case .slowMotion: return photos.filter { $0.asset.mediaSubtypes.contains(.videoHighFrameRate) }
+        case .timeLapse: return photos.filter { $0.asset.mediaSubtypes.contains(.videoTimelapse) }
         }
     }
 }
