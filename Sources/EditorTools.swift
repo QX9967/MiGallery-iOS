@@ -1,0 +1,351 @@
+#if os(iOS)
+import SwiftUI
+import CoreImage
+
+enum EditPanel: String, CaseIterable {
+    case live = "动态照片", smart = "AI修图", crop = "裁切", adjust = "调节", style = "滤镜"
+    case watermark = "水印", mark = "标记", beauty = "美颜"
+    case movie = "剪辑", music = "音乐", text = "文字", format = "画幅"
+
+    var icon: String {
+        switch self {
+        case .smart: return "photo.badge.plus"
+        case .crop: return "crop"
+        case .adjust: return "slider.horizontal.3"
+        case .style: return "camera.filters"
+        case .watermark: return "rectangle.bottomthird.inset.filled"
+        case .mark: return "pencil.and.scribble"
+        case .beauty: return "face.smiling"
+        case .movie: return "scissors"
+        case .live: return "livephoto"
+        case .music: return "music.note"
+        case .text: return "t.square"
+        case .format: return "aspectratio"
+        }
+    }
+}
+
+struct ToolStrip: View {
+    let video: Bool
+    let live: Bool
+    let panel: EditPanel
+    let select: (EditPanel) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    private var tabs: [EditPanel] {
+        if video { return [.movie, .music, .text, .format, .adjust, .style] }
+        return (live ? [.live] : []) + [.smart, .crop, .adjust, .style, .watermark, .mark, .beauty]
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(tabs, id: \.self) { tab in
+                        let selected = panel == tab && !video
+                        Button { select(tab) } label: {
+                            VStack(spacing: 5) {
+                                Image(systemName: tab.icon).font(.system(size: video ? 21 : 19))
+                                    .frame(height: 22)
+                                Text(tab.rawValue).font(.system(size: 10, weight: .medium))
+                            }
+                            .foregroundStyle(video || selected ? Color.black : Color(white: 0.48))
+                            .frame(width: selected ? 76 : 68, height: 49)
+                            .background(selected ? Color.white : .clear, in: Capsule()).contentShape(Rectangle())
+                        }.id(tab).accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }.padding(.horizontal, 10)
+            }.scrollIndicators(.hidden)
+            .onAppear { proxy.scrollTo(panel, anchor: .center) }
+            .onChange(of: panel) { _, value in
+                withAnimation(reduced ? nil : .snappy(duration: 0.24)) { proxy.scrollTo(value, anchor: .center) }
+            }
+        }.frame(height: 61)
+    }
+}
+
+struct EditRuler: View {
+    let name: String
+    @Binding var value: Double
+    var range: ClosedRange<Double>
+    var neutral = 0.0
+    var unit = ""
+    var factor = 100.0
+    let track: (Bool) -> Void
+    @State private var start: Double?
+    private var span: Double { range.upperBound - range.lowerBound }
+    private var label: String { String(format: "%.0f", (value - neutral) * factor) + unit }
+    var body: some View {
+        GeometryReader { g in
+            let w = max(1, g.size.width)
+            let step = w / 36
+            let offset = (value - neutral) / span * w
+            Canvas { context, size in
+                for tick in -36...36 {
+                    let x = size.width / 2 + CGFloat(tick) * step - offset
+                    let v = neutral + Double(tick) * span / 36
+                    if x < 0 || x > w || v < range.lowerBound || v > range.upperBound { continue }
+                    let height: CGFloat = tick == 0 ? 21 : tick % 6 == 0 ? 16 : 12
+                    let rect = CGRect(x: x, y: size.height / 2 - height / 2, width: 1.3, height: height)
+                    context.fill(Path(rect), with: .color(.black.opacity(tick == 0 ? 0.8 : 0.36)))
+                }
+                context.fill(Path(CGRect(x: w / 2 - 1, y: size.height / 2 - 14, width: 2, height: 28)), with: .color(.orange))
+            }
+            .overlay(alignment: .top) {
+                if start != nil || value != neutral {
+                    Text(label).font(.caption.monospacedDigit()).offset(y: -8)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1).onChanged { drag in
+                if start == nil { start = value; track(true) }
+                let next = (start ?? value) - drag.translation.width / w * span
+                value = abs(next - neutral) < span * 0.008 ? neutral : min(range.upperBound, max(range.lowerBound, next))
+            }.onEnded { _ in finish() })
+            .onTapGesture(count: 2) { value = neutral }
+        }.padding(.horizontal, 20).frame(height: 45)
+        .onDisappear { finish() }
+        .accessibilityElement().accessibilityLabel(name).accessibilityValue(label)
+        .accessibilityAdjustableAction { direction in
+            value = min(range.upperBound, max(range.lowerBound, value + (direction == .increment ? 1 : -1) * span / 100))
+        }
+    }
+    private func finish() {
+        if start != nil { start = nil; track(false) }
+    }
+}
+
+struct EditorCard: View {
+    let title: String
+    let icon: String
+    var selected = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 21))
+                    .rotationEffect(.degrees(title == "垂直" ? 90 : 0)).frame(height: 23)
+                Text(title).font(.system(size: 13, weight: .medium))
+            }
+            .frame(width: 81, height: 65)
+            .background(Color(white: 0.9), in: RoundedRectangle(cornerRadius: 12))
+            .overlay { if selected { RoundedRectangle(cornerRadius: 15).stroke(.orange, lineWidth: 2.5).padding(-4) } }
+        }.accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct TuningPanel: View {
+    struct Control: Identifiable {
+        let id: String
+        let icon: String
+        let key: WritableKeyPath<MediaAdjustments, Double>
+        let range: ClosedRange<Double>
+        init(_ name: String, _ icon: String, _ key: WritableKeyPath<MediaAdjustments, Double>,
+             _ range: ClosedRange<Double> = -1...1) {
+            id = name
+            self.icon = icon
+            self.key = key
+            self.range = range
+        }
+    }
+
+    static let groups: [[Control]] = [
+        [Control("曝光", "plusminus.circle", \.exposure, -2...2), Control("亮度", "sun.max", \.brightness, -0.5...0.5),
+         Control("对比度", "circle.lefthalf.filled", \.contrast, 0.5...1.5),
+         Control("高光", "sun.max.fill", \.highlights), Control("阴影", "sun.min", \.shadows)],
+        [Control("饱和度", "drop", \.saturation, 0...2), Control("自然饱和度", "paintpalette", \.vibrance),
+         Control("色温", "thermometer.medium", \.warmth), Control("色调", "eyedropper", \.tint)],
+        [Control("锐化", "triangle", \.sharpness, 0...1.5), Control("降噪", "aqi.medium", \.smooth, 0...1),
+         Control("暗角", "circle.dotted", \.vignette, 0...1)]
+    ]
+    @Binding var edit: MediaAdjustments
+    let track: (Bool) -> Void
+    let enhance: () -> Void
+    @State private var group = 0
+    @State private var active: Control?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let active {
+                HStack(spacing: 0) {
+                    Button { self.active = nil } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                        .accessibilityLabel("返回调节分类")
+                    EditRuler(name: active.id, value: $edit[dynamicMember: active.key], range: active.range,
+                              neutral: MediaAdjustments()[keyPath: active.key], track: track)
+                    Button { edit[keyPath: active.key] = MediaAdjustments()[keyPath: active.key] } label: {
+                        Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+                    }.accessibilityLabel("重置" + active.id)
+                }
+            } else {
+                HStack(spacing: 14) {
+                    ForEach(Array(["影调", "颜色", "细节"].enumerated()), id: \.offset) { index, label in
+                        Button(label) { group = index }
+                            .font(.system(size: 14, weight: index == group ? .semibold : .regular))
+                            .foregroundStyle(index == group ? .black : .gray).frame(width: 48, height: 45)
+                    }
+                }
+            }
+            ScrollView(.horizontal) {
+                HStack(spacing: 11) {
+                    if group == 0 {
+                        EditorCard(title: "智能美化", icon: "wand.and.stars") { active = nil; enhance() }
+                    }
+                    ForEach(Self.groups[group]) { item in
+                        EditorCard(title: item.id, icon: item.icon, selected: item.id == active?.id) {
+                            active = item.id == active?.id ? nil : item
+                        }
+                    }
+                }.padding(.horizontal, 14).padding(.vertical, 7)
+            }.scrollIndicators(.hidden).id(group).frame(height: 79)
+        }
+    }
+}
+
+struct CropTools: View {
+    @Binding var edit: MediaAdjustments
+    let live: Bool
+    let track: (Bool) -> Void
+    let straighten: () -> Void
+    @State private var tool = 1
+    private let labels = ["画幅", "旋转", "水平", "垂直", "缩放"]
+    private let symbols = ["aspectratio", "rotate.3d", "rectangle.compress.vertical", "rectangle.compress.vertical", "plus.magnifyingglass"]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { edit.mirrored.toggle() } label: {
+                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right").frame(width: 44, height: 44)
+                }.accessibilityLabel("水平翻转")
+                Spacer()
+                Button(action: straighten) {
+                    Label("智能", systemImage: "viewfinder").font(.system(size: 13))
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.gray)).frame(minHeight: 44)
+                }.foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    var next = edit
+                    next.turns = (next.turns + 1) % 4
+                    swap(&next.horizontal, &next.vertical)
+                    next.vertical = 1 - next.vertical
+                    if next.ratio > 0 && !live { next.ratio = 1 / next.ratio }
+                    edit = next
+                } label: { Image(systemName: "rotate.left").frame(width: 44, height: 44) }
+                    .accessibilityLabel("向左旋转九十度")
+            }.font(.system(size: 20)).padding(.horizontal, 12)
+            Group {
+                switch tool {
+                case 0: ratios
+                case 1: EditRuler(name: "旋转", value: $edit.rotation, range: -45...45, unit: "°", factor: 1, track: track)
+                case 2: EditRuler(name: "水平", value: $edit.keystoneX, range: -0.27...0.27, factor: 370, track: track)
+                case 3: EditRuler(name: "垂直", value: $edit.keystoneY, range: -0.27...0.27, factor: 370, track: track)
+                default: EditRuler(name: "缩放", value: $edit.zoom, range: 1...4, neutral: 1, unit: "%", track: track)
+                }
+            }.frame(height: 58)
+            ScrollView(.horizontal) {
+                HStack(spacing: 12) {
+                    ForEach(labels.indices, id: \.self) { i in
+                        EditorCard(title: labels[i], icon: symbols[i], selected: tool == i) { tool = i }
+                    }
+                }.padding(.horizontal, 14).padding(.vertical, 7)
+            }.scrollIndicators(.hidden).frame(height: 79)
+        }
+    }
+
+    @ViewBuilder private var ratios: some View {
+        if live {
+            Text("实况保留原画幅，可捏合缩放或拖动取景").font(.footnote)
+        } else {
+            ScrollView(.horizontal) {
+                HStack {
+                    ForEach(["原比例", "1:1", "4:3", "3:4", "4:5", "16:9", "9:16"], id: \.self) { label in
+                        let parts = label.split(separator: ":").compactMap { Double($0) }
+                        let ratio = parts.count == 2 ? parts[0] / parts[1] : 0.0
+                        Button(label) { edit.ratio = ratio }.font(.system(size: 13)).padding(.horizontal, 12)
+                            .frame(height: 36).background(edit.ratio == ratio ? .white : .clear, in: Capsule())
+                    }
+                }.padding(.horizontal, 10)
+            }.scrollIndicators(.hidden).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct StyleSample: View {
+    let image: CIImage?
+    let style: ToneStyle
+    @State private var thumbnail: CGImage?
+    var body: some View {
+        Color.gray.opacity(0.16).overlay {
+            if let thumbnail { Image(decorative: thumbnail, scale: 1).resizable().scaledToFill() }
+        }.clipped().task(id: image) {
+            guard let image else { return }
+            var value = MediaAdjustments()
+            value.style = style
+            value.ratio = 1
+            let adjusted = value.render(image, outputSize: CGSize(width: 150, height: 150))
+            let cg = await Task.detached { EditSource.context.createCGImage(adjusted, from: adjusted.extent) }.value
+            if !Task.isCancelled { thumbnail = cg }
+        }
+    }
+}
+
+struct MarkTray: View {
+    @Binding var tool: EditorMark.Tool
+    @Binding var ink: Int
+    @Binding var width: Double
+    let insert: (EditorMark.Tool) -> Void
+    @State private var options = false
+    var body: some View {
+        VStack(spacing: 8) {
+            if options {
+                HStack {
+                    ForEach(EditorMark.inks.indices, id: \.self) { i in
+                        Button { ink = i } label: {
+                            Circle().fill(Color(cgColor: EditorMark.inks[i])).frame(width: 21, height: 21)
+                                .overlay(Circle().stroke(ink == i ? Color.orange : .gray, lineWidth: ink == i ? 2 : 0.5))
+                                .frame(width: 28, height: 44)
+                        }.accessibilityLabel(["红色", "白色", "黑色", "黄色", "蓝色", "绿色"][i])
+                    }
+                    Slider(value: $width, in: 0.003...0.045).tint(.black).accessibilityLabel("笔画粗细")
+                }
+            }
+            HStack(alignment: .bottom, spacing: 0) {
+                ForEach(EditorMark.Tool.allCases, id: \.self) { item in
+                    Button {
+                        if item == .text || item == .sticker { insert(item) }
+                        else { options = item == tool ? !options : false; tool = item }
+                    } label: {
+                        instrument(item).frame(maxWidth: .infinity).frame(height: 72, alignment: .bottom)
+                            .offset(y: tool == item ? 0 : 14).contentShape(Rectangle())
+                    }.accessibilityLabel(item.rawValue)
+                }
+            }.padding(.horizontal, 14).frame(height: 74)
+                .background(.white, in: RoundedRectangle(cornerRadius: 17)).clipped()
+        }.padding(.horizontal, 12)
+    }
+
+    @ViewBuilder private func instrument(_ item: EditorMark.Tool) -> some View {
+        let shade = LinearGradient(colors: [.gray.opacity(0.23), .white, .gray.opacity(0.22)], startPoint: .leading, endPoint: .trailing)
+        if item == .sticker {
+            Image(systemName: "face.smiling.fill").font(.system(size: 29)).foregroundStyle(.yellow).padding(.bottom, 19)
+        } else if item == .pen {
+            VStack(spacing: 0) {
+                Image(systemName: "triangle.fill").font(.system(size: 12)).foregroundStyle(Color(cgColor: EditorMark.inks[ink]))
+                Rectangle().fill(shade).frame(width: 13, height: 21)
+                Rectangle().fill(Color(cgColor: EditorMark.inks[ink])).frame(width: 21, height: 4)
+                Rectangle().fill(shade).frame(width: 21, height: 26)
+            }
+        } else {
+            RoundedRectangle(cornerRadius: 4).fill(shade).frame(width: 27, height: 60)
+                .overlay(alignment: .top) {
+                    switch item {
+                    case .mosaic: Image(systemName: "checkerboard.rectangle").foregroundStyle(.cyan).padding(.top, 7)
+                    case .eraser: RoundedRectangle(cornerRadius: 4).fill(.pink.gradient.opacity(0.5)).frame(height: 23)
+                    case .text: Image(systemName: "t.square").padding(.top, 12)
+                    case .signature: Image(systemName: "signature").resizable().scaledToFit().frame(width: 22).padding(.top, 12)
+                    default: Image(systemName: "square.on.circle").padding(.top, 12)
+                    }
+                }.foregroundStyle(.gray)
+        }
+    }
+}
+#endif

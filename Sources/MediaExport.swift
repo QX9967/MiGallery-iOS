@@ -2,6 +2,7 @@
 @preconcurrency import Photos
 import CoreImage
 import ImageIO
+import CoreText
 
 struct EditError: LocalizedError {
     let errorDescription: String?
@@ -9,7 +10,78 @@ struct EditError: LocalizedError {
 }
 
 extension MediaAdjustments {
-    func render(_ image: CIImage, outputSize: CGSize? = nil) -> CIImage {
+    func orientedSize(_ size: CGSize) -> CGSize {
+        turns % 2 == 0 ? size : CGSize(width: size.height, height: size.width)
+    }
+
+    func videoSize(_ original: CGSize) -> CGSize {
+        let crop = cropRect(CGRect(origin: .zero, size: orientedSize(original)))
+        let scale = maxSide > 0 ? min(1, Double(maxSide) / max(1, crop.width, crop.height)) : 1
+        return CGSize(width: max(2, floor(crop.width * scale / 2) * 2),
+                      height: max(2, floor(crop.height * scale / 2) * 2))
+    }
+
+    private func straighten(_ input: CIImage) -> CIImage {
+        var result = input.oriented([.up, .left, .down, .right][turns % 4])
+        if mirrored { result = result.oriented(.upMirrored) }
+        let b = result.extent
+        if rotation != 0 {
+            let angle = -rotation * .pi / 180
+            let scale = abs(cos(angle)) + abs(sin(angle)) * max(b.width / b.height, b.height / b.width)
+            let t = CGAffineTransform(translationX: b.midX, y: b.midY)
+                .rotated(by: angle).scaledBy(x: scale, y: scale).translatedBy(x: -b.midX, y: -b.midY)
+            result = result.clampedToExtent().transformed(by: t).cropped(to: b)
+        }
+        if keystoneX != 0 || keystoneY != 0 {
+            let top = max(0, keystoneY) * b.width, bottom = max(0, -keystoneY) * b.width
+            let left = max(0, keystoneX) * b.height, right = max(0, -keystoneX) * b.height
+            let corrected = result.applyingFilter("CIPerspectiveCorrection", parameters: [
+                "inputTopLeft": CIVector(x: b.minX + top, y: b.maxY - left),
+                "inputTopRight": CIVector(x: b.maxX - top, y: b.maxY - right),
+                "inputBottomLeft": CIVector(x: b.minX + bottom, y: b.minY + left),
+                "inputBottomRight": CIVector(x: b.maxX - bottom, y: b.minY + right)
+            ])
+            let r = corrected.extent
+            if !r.isEmpty {
+                let t = CGAffineTransform(translationX: b.minX, y: b.minY)
+                    .scaledBy(x: b.width / r.width, y: b.height / r.height).translatedBy(x: -r.minX, y: -r.minY)
+                result = corrected.transformed(by: t).cropped(to: b)
+            }
+        }
+        return result
+    }
+
+    private func finish(_ input: CIImage) -> CIImage {
+        let size = input.extent.size
+        var image = input
+        if exposure != 0 { image = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": exposure]) }
+        if highlights != 0 || shadows != 0 {
+            image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                "inputHighlightAmount": 1 + highlights, "inputShadowAmount": shadows])
+        }
+        if warmth != 0 || tint != 0 {
+            image = image.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: 6500 + 3000 * warmth, y: tint * 100),
+                "inputTargetNeutral": CIVector(x: 6500, y: 0)])
+        }
+        if vibrance != 0 { image = image.applyingFilter("CIVibrance", parameters: ["inputAmount": vibrance]) }
+        if smooth > 0 {
+            image = image.applyingFilter("CINoiseReduction", parameters: [
+                "inputNoiseLevel": 0.12 * smooth, "inputSharpness": 0.05])
+        }
+        if sharpness > 0 {
+            image = image.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": sharpness])
+        }
+        if vignette > 0 {
+            image = image.applyingFilter("CIVignette", parameters: ["inputIntensity": vignette * 2, "inputRadius": 1])
+        }
+        image = image.cropped(to: input.extent)
+        guard !marks.isEmpty else { return image }
+        return EditorMark.composite(marks, on: image, size: size)
+    }
+
+    func render(_ input: CIImage, outputSize: CGSize? = nil) -> CIImage {
+        let image = straighten(input)
         let rect = cropRect(image.extent)
         let size = outputSize ?? CGSize(width: max(1, rect.width.rounded()), height: max(1, rect.height.rounded()))
         let transform = CGAffineTransform(scaleX: size.width / rect.width, y: size.height / rect.height)
@@ -25,42 +97,56 @@ extension MediaAdjustments {
                 "inputBVector": CIVector(x: 0, y: 0, z: gain(b), w: 0)
             ])
         }
-        if brightness == 0 && contrast == 1 && saturation == 1 { return cropped }
-        return cropped.applyingFilter("CIColorControls", parameters: [
+        if brightness == 0 && contrast == 1 && saturation == 1 { return finish(cropped) }
+        return finish(cropped.applyingFilter("CIColorControls", parameters: [
             kCIInputBrightnessKey: brightness, kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation
-        ])
+        ]))
     }
 
-    func composition(for asset: AVAsset) -> AVVideoComposition {
+    private var withoutCaptions: Self {
+        var value = self
+        if !marks.contains(where: { $0.tool == .mosaic }) { value.marks = [] }
+        return value
+    }
+
+    func composition(for asset: AVAsset, outputSize: CGSize? = nil) -> AVVideoComposition {
+        // Video captions don't change over time. Rasterize them once per render size.
+        let captions = CaptionLayer()
+        let base = withoutCaptions
         let composition = AVMutableVideoComposition(asset: asset, applyingCIFiltersWithHandler: { request in
-            let result = render(request.sourceImage, outputSize: request.renderSize)
+            let size = request.renderSize
+            var result = base.render(request.sourceImage, outputSize: size)
+            if !marks.isEmpty && base.marks.isEmpty {
+                result = captions.image(marks, size: size).composited(over: result)
+            }
             request.finish(with: result, context: nil)
         })
-        let crop = cropRect(CGRect(origin: .zero, size: composition.renderSize))
-        composition.renderSize = CGSize(width: max(2, floor(crop.width / 2) * 2),
-                                        height: max(2, floor(crop.height / 2) * 2))
+        composition.renderSize = outputSize ?? videoSize(composition.renderSize)
         return composition
     }
 
-    func exportMovie(_ asset: AVAsset, duration: Double, to url: URL) async throws {
+    static let musicTrack: CMPersistentTrackID = 7801
+    func audioMix(for tracks: [AVAssetTrack]) -> AVAudioMix {
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = tracks.map {
+            let parameters = AVMutableAudioMixInputParameters(track: $0)
+            parameters.setVolume(Float($0.trackID == Self.musicTrack ? musicVolume : volume), at: .zero)
+            return parameters
+        }
+        return mix
+    }
+
+    func exportMovie(_ asset: AVAsset, duration: Double, to url: URL, outputSize: CGSize? = nil) async throws {
         guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
             throw EditError("无法导出此视频。")
         }
-        export.videoComposition = composition(for: asset)
+        export.videoComposition = composition(for: asset, outputSize: outputSize)
         let end = self.end ?? duration
         guard end > start, end <= duration else { throw EditError("请重新选择视频片段。") }
         export.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
                                        end: CMTime(seconds: end, preferredTimescale: 600))
-        if volume != 1 {
-            let mix = AVMutableAudioMix()
-            let tracks = try await asset.loadTracks(withMediaType: .audio)
-            mix.inputParameters = tracks.map {
-                let parameters = AVMutableAudioMixInputParameters(track: $0)
-                parameters.setVolume(Float(volume), at: .zero)
-                return parameters
-            }
-            export.audioMix = mix
-        }
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        if !tracks.isEmpty { export.audioMix = audioMix(for: tracks) }
         if #available(iOS 18, *) {
             try await export.export(to: url, as: .mov)
         } else {
@@ -69,6 +155,87 @@ extension MediaAdjustments {
             await export.export()
             guard export.status == .completed else { throw export.error ?? EditError("视频导出未完成。") }
         }
+    }
+}
+
+
+private final class CaptionLayer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cached: CIImage?
+    func image(_ marks: [EditorMark], size: CGSize) -> CIImage {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached, cached.extent.size == size { return cached }
+        let clear = CIImage.clear.cropped(to: CGRect(origin: .zero, size: size))
+        let image = EditorMark.composite(marks, on: clear, size: size)
+        cached = image
+        return image
+    }
+}
+
+extension EditorMark {
+    static let inks: [CGColor] = [
+        CGColor(red: 0.98, green: 0.18, blue: 0.2, alpha: 1), CGColor(gray: 1, alpha: 1),
+        CGColor(gray: 0, alpha: 1), CGColor(red: 1, green: 0.75, blue: 0, alpha: 1),
+        CGColor(red: 0.05, green: 0.55, blue: 1, alpha: 1), CGColor(red: 0.1, green: 0.76, blue: 0.39, alpha: 1)
+    ]
+
+    // Marks are stored in normalized display coordinates, independent of preview resolution.
+    static func composite(_ marks: [EditorMark], on image: CIImage, size: CGSize) -> CIImage {
+        let short = min(size.width, size.height)
+        var result = image
+        for mask in [true, false] {
+            let strokes = marks.filter { ($0.tool == .mosaic) == mask }
+            guard !strokes.isEmpty else { continue }
+            let scale = min(1, 4096 / max(size.width, size.height))
+            guard let c = CGContext(data: nil, width: Int(ceil(size.width * scale)), height: Int(ceil(size.height * scale)),
+                                    bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+            c.scaleBy(x: scale, y: scale)
+            c.setLineCap(.round)
+            c.setLineJoin(.round)
+            for stroke in strokes {
+                let points = stroke.points.map { CGPoint(x: $0.x * size.width, y: (1 - $0.y) * size.height) }
+                guard let first = points.first, let last = points.last else { continue }
+                let ink = mask ? CGColor(gray: 1, alpha: 1) : inks[stroke.color]
+                let width = max(1, short * stroke.width)
+                c.setStrokeColor(ink)
+                c.setLineWidth(width)
+                switch stroke.tool {
+                case .box:
+                    c.stroke(CGRect(x: first.x, y: first.y, width: last.x - first.x, height: last.y - first.y).standardized)
+                case .text, .sticker:
+                    let font = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, width, nil)
+                    let text = NSAttributedString(string: stroke.text, attributes: [
+                        NSAttributedString.Key(kCTFontAttributeName as String): font,
+                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): ink])
+                    let line = CTLineCreateWithAttributedString(text)
+                    let length = CTLineGetTypographicBounds(line, nil, nil, nil)
+                    let factor = min(1, size.width * 0.94 / max(1, length))
+                    c.saveGState()
+                    c.translateBy(x: max(0, min(size.width - length * factor, first.x - length * factor / 2)),
+                                  y: max(width * 0.2, min(size.height - width, first.y - width * 0.35)))
+                    c.scaleBy(x: factor, y: factor)
+                    c.setShadow(offset: .zero, blur: width * 0.1, color: CGColor(gray: 0, alpha: 0.6))
+                    c.textPosition = .zero
+                    CTLineDraw(line, c)
+                    c.restoreGState()
+                default:
+                    c.beginPath()
+                    c.move(to: first)
+                    for point in points { c.addLine(to: point) }
+                    c.strokePath()
+                }
+            }
+            guard let bitmap = c.makeImage() else { continue }
+            let overlay = CIImage(cgImage: bitmap).transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+            if mask {
+                let pixels = image.clampedToExtent().applyingFilter("CIPixellate", parameters: ["inputScale": max(5, short / 34)])
+                result = pixels.applyingFilter("CIBlendWithAlphaMask", parameters: [
+                    kCIInputMaskImageKey: overlay, kCIInputBackgroundImageKey: result])
+            } else { result = overlay.composited(over: result) }
+        }
+        return result.cropped(to: image.extent)
     }
 }
 
@@ -168,14 +335,22 @@ final class EditSource {
         return CIImage(cgImage: cg)
     }
 
-    func save(_ edit: MediaAdjustments, photo: Photo) async throws {
+    func save(_ edit: MediaAdjustments, photo: Photo, project: MovieProject?, asVideo: Bool) async throws {
+        if asVideo, let project {
+            let copy = EditorFile()
+            try await edit.exportMovie(project.asset, duration: project.duration, to: copy.url)
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: copy.url, options: nil)
+            }
+            return
+        }
         let output = PHContentEditingOutput(contentEditingInput: input)
         output.adjustmentData = PHAdjustmentData(formatIdentifier: "app.shiguang.mediaedit",
-                                                  formatVersion: "1", data: try JSONEncoder().encode(edit))
+                                                  formatVersion: "2", data: try JSONEncoder().encode(edit))
         if photo.live {
             try await saveLive(edit, output)
-        } else if let movie {
-            try await edit.exportMovie(movie, duration: duration, to: output.renderedContentURL)
+        } else if let project {
+            try await edit.exportMovie(project.asset, duration: project.duration, to: output.renderedContentURL)
         } else if let still {
             let color = CGColorSpace(name: CGColorSpace.sRGB)!
             try Self.context.writeJPEGRepresentation(of: edit.render(still), to: output.renderedContentURL,

@@ -127,7 +127,93 @@ enum SceneWords {
     }
 }
 
+struct EditHistory<Value: Equatable> {
+    private(set) var value: Value
+    private var past = [Value]()
+    private var future = [Value]()
+    private var baseline: Value?
+    var canUndo: Bool { !past.isEmpty }
+    var canRedo: Bool { !future.isEmpty }
+
+    init(_ value: Value) { self.value = value }
+    mutating func begin() { if baseline == nil { baseline = value } }
+    mutating func set(_ new: Value) {
+        guard new != value else { return }
+        if baseline == nil { record(value) }
+        value = new
+    }
+    mutating func finish() {
+        if let baseline, value != baseline { record(baseline) }
+        baseline = nil
+    }
+    private mutating func record(_ old: Value) {
+        past.append(old)
+        if past.count > 60 { past.removeFirst() }
+        future.removeAll()
+    }
+    mutating func undo() {
+        finish()
+        guard let old = past.popLast() else { return }
+        future.append(value)
+        value = old
+    }
+    mutating func redo() {
+        finish()
+        guard let next = future.popLast() else { return }
+        past.append(value)
+        value = next
+    }
+}
+
+struct EditorMark: Codable, Equatable {
+    enum Tool: String, CaseIterable, Codable {
+        case pen = "画笔", mosaic = "马赛克", eraser = "橡皮擦", box = "矩形", text = "文字", signature = "签名", sticker = "贴纸"
+    }
+    var tool: Tool
+    var points: [CGPoint]
+    var color: Int = 0
+    var width: Double = 0.012
+    var text = ""
+
+    func hits(_ point: CGPoint) -> Bool {
+        guard let first = points.first, let last = points.last else { return false }
+        if tool == .text || tool == .sticker {
+            return abs(point.y - first.y) < width && abs(point.x - first.x) < max(0.06, width * Double(text.count) / 2)
+        }
+        if tool == .box {
+            return CGRect(x: first.x, y: first.y, width: last.x - first.x, height: last.y - first.y)
+                .standardized.insetBy(dx: -0.03, dy: -0.03).contains(point)
+        }
+        var a = first
+        for b in points {
+            let dx = b.x - a.x, dy = b.y - a.y
+            let t = min(1, max(0, ((point.x - a.x) * dx + (point.y - a.y) * dy) / max(0.000001, dx * dx + dy * dy)))
+            if hypot(point.x - a.x - t * dx, point.y - a.y - t * dy) < max(0.035, width) { return true }
+            a = b
+        }
+        return false
+    }
+}
+
 struct MediaAdjustments: Codable, Equatable {
+    var turns = 0
+    var mirrored = false
+    var rotation = 0.0
+    var keystoneX = 0.0
+    var keystoneY = 0.0
+    var exposure = 0.0
+    var highlights = 0.0
+    var shadows = 0.0
+    var warmth = 0.0
+    var tint = 0.0
+    var vibrance = 0.0
+    var sharpness = 0.0
+    var vignette = 0.0
+    var smooth = 0.0
+    var marks = [EditorMark]()
+    var maxSide = 0
+    var musicVolume = 0.45
+
     var ratio = 0.0
     var zoom = 1.0
     var horizontal = 0.5
@@ -141,6 +227,23 @@ struct MediaAdjustments: Codable, Equatable {
     var coverTime: Double?
     var start = 0.0
     var end: Double?
+
+    // Positive deltas pull the moving corner inward. Keep the opposite corner fixed.
+    mutating func resizeCorner(in box: CGRect, left: Bool, top: Bool, dx: Double, dy: Double,
+                               initial: MediaAdjustments) {
+        let rect = initial.cropRect(box)
+        let limitX = left ? rect.maxX - box.minX : box.maxX - rect.minX
+        let limitY = top ? rect.maxY - box.minY : box.maxY - rect.minY
+        let w = min(limitX, max(box.width / 8, rect.width * (1 - dx)))
+        let h = min(limitY, max(box.height / 8, rect.height * (1 - dy)))
+        ratio = w / h
+        zoom = max(1, min(4, box.width / w, box.height / h))
+        let actual = cropRect(box)
+        let x = left ? rect.maxX - actual.width : rect.minX
+        let y = top ? rect.maxY - actual.height : rect.minY
+        horizontal = actual.width < box.width ? min(1, max(0, (x - box.minX) / (box.width - actual.width))) : 0.5
+        vertical = actual.height < box.height ? min(1, max(0, (y - box.minY) / (box.height - actual.height))) : 0.5
+    }
 
     // Work in upright Core Image coordinates, with the origin at the bottom left.
     func cropRect(_ extent: CGRect) -> CGRect {

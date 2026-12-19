@@ -1,38 +1,14 @@
 #if os(iOS)
 import SwiftUI
-import AVFoundation
+@preconcurrency import AVFoundation
+import PhotosUI
 import CoreImage
+import Vision
 
-private enum EditPanel: String, CaseIterable {
-    case style = "风格", adjust = "调整", crop = "裁剪", movie = "视频", live = "实况"
-    var icon: String {
-        switch self {
-        case .style: return "camera.filters"
-        case .adjust: return "slider.horizontal.3"
-        case .crop: return "crop"
-        case .movie: return "film"
-        case .live: return "livephoto"
-        }
-    }
-}
-
-private struct StyleSample: View {
-    let image: CIImage?
-    let style: ToneStyle
-    @State private var thumbnail: CGImage?
-    var body: some View {
-        Color.gray.opacity(0.16).overlay {
-            if let thumbnail { Image(decorative: thumbnail, scale: 1).resizable().scaledToFill() }
-        }.clipped().task(id: image) {
-            guard let image else { return }
-            var value = MediaAdjustments()
-            value.style = style
-            value.ratio = 1
-            let adjusted = value.render(image, outputSize: CGSize(width: 150, height: 150))
-            let cg = await Task.detached { EditSource.context.createCGImage(adjusted, from: adjusted.extent) }.value
-            if !Task.isCancelled { thumbnail = cg }
-        }
-    }
+private struct EditSession: Equatable {
+    var edit = MediaAdjustments()
+    var project: MovieProject?
+    var videoCopy = false
 }
 
 struct MediaEditor: View {
@@ -40,42 +16,135 @@ struct MediaEditor: View {
     @EnvironmentObject private var library: Library
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSize
-    @State private var panel = EditPanel.adjust
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var panel: EditPanel
+    @State private var history = EditHistory(EditSession())
     @State private var source: EditSource?
-    @State private var edit = MediaAdjustments()
+    @State private var base: MovieProject?
     @State private var position = 0.0
+    @State private var sampleTime: Double?
+    @State private var scrubbing = false
     @State private var frame: CIImage?
     @State private var preview: CGImage?
+    @State private var original: CGImage?
     @State private var player: AVPlayer?
-    @State private var saving = false
+    @State private var observer: Any?
+    @State private var audioTracks = [AVAssetTrack]()
+    @State private var originalFrame: CIImage?
+    @State private var busy: String?
     @State private var problem: String?
     @State private var initialError = false
     @State private var revision = 0
     @State private var loadingFrame = false
     @State private var beforeMute = 1.0
+    @State private var comparing = false
+    @State private var trimming = false
+    @State private var discard = false
+    @State private var musicPicker = false
+    @State private var clipPicker = false
+    @State private var clip: PhotosPickerItem?
+    @State private var entry = ""
+    @State private var askingText = false
+    @State private var stickers = false
+    @State private var tool = EditorMark.Tool.pen
+    @State private var ink = 0
+    @State private var width = 0.012
+    @State private var dragBase: MediaAdjustments?
+    @State private var moving: Int?
+    @State private var zoomBase: Double?
 
-    private var panels: [EditPanel] {
-        [.style, .adjust, .crop] + (photo.live ? [.live] : photo.video ? [.movie] : [])
+    init(photo: Photo) {
+        self.photo = photo
+        _panel = State(initialValue: photo.live ? .live : photo.video ? .movie : .adjust)
     }
 
+    private var edit: MediaAdjustments { history.value.edit }
+    private var binding: Binding<MediaAdjustments> {
+        Binding(get: { edit }, set: { new in change { $0.edit = new } })
+    }
+    private var movie: MovieProject? { history.value.project ?? base }
+    private var changed: Bool { history.value != EditSession() }
+    private var crop: Bool { panel == .crop || panel == .format }
+    private var compact: Bool { verticalSize == .compact }
+    private var videoCopy: Bool { history.value.videoCopy || (photo.live && (edit.start > 0 || edit.end != nil)) }
+    private var previewEdit: MediaAdjustments {
+        var value = edit
+        if photo.live, !videoCopy, let still = source?.still {
+            value.ratio = still.extent.width / still.extent.height
+        }
+        return value
+    }
+    private var animation: Animation? { reduced ? nil : .snappy(duration: 0.22) }
+
     var body: some View {
+        layout
+            .buttonStyle(.plain).foregroundStyle(.black).tint(.black)
+            .background(Color(white: 0.95).ignoresSafeArea())
+            .preferredColorScheme(.light)
+            .disabled(busy != nil)
+            .interactiveDismissDisabled(changed || busy != nil)
+            .edgeBack(enabled: busy == nil && !crop && panel != .mark && panel != .live && !photo.video) { cancel() }
+            .overlay {
+                if let busy {
+                    ZStack {
+                        Color.black.opacity(0.24).ignoresSafeArea()
+                        ProgressView(busy).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    }
+                }
+            }
+            .task(id: revision) { await load() }
+            .task(id: movie) {
+                audioTracks = []
+                if let movie, let tracks = try? await movie.asset.loadTracks(withMediaType: .audio), !Task.isCancelled {
+                    audioTracks = tracks
+                }
+            }
+            .task(id: FrameKey(movie: movie, time: sampleTime, scrubbing: scrubbing)) { await sample() }
+            .task(id: RenderKey(frame: frame, edit: previewEdit)) { await render() }
+            .onDisappear { stop() }
+            .alert("编辑未完成", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text(problem ?? "") }
+            .confirmationDialog("放弃本次编辑？", isPresented: $discard, titleVisibility: .visible) {
+                Button("放弃更改", role: .destructive) { dismiss() }
+                Button("继续编辑", role: .cancel) {}
+            }
+            .alert(panel == .watermark ? "添加水印" : "添加文字", isPresented: $askingText) {
+                TextField("输入文字", text: $entry)
+                Button("取消", role: .cancel) {}
+                Button("添加") { addText(entry) }
+            }
+            .confirmationDialog("选择贴纸", isPresented: $stickers) {
+                ForEach(["⭐️", "❤️", "🌻", "😎", "🐱", "🎉"], id: \.self) { item in
+                    Button(item) { addText(item, sticker: true) }
+                }
+            }
+            .fileImporter(isPresented: $musicPicker, allowedContentTypes: [.audio]) { result in
+                do {
+                    let url = try result.get()
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    rebuild(music: try EditorFile(copying: url))
+                } catch { problem = error.localizedDescription }
+            }
+            .photosPicker(isPresented: $clipPicker, selection: $clip, matching: .videos)
+            .onChange(of: clip) { _, item in
+                if let item { rebuild(music: movie?.music, item: item) }
+            }
+    }
+
+    private var layout: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button("取消") { stop(); dismiss() }.frame(minWidth: 52, minHeight: 44)
-                Spacer()
-                Button("重置") { stop(); edit = MediaAdjustments(); position = 0 }
-                    .disabled(edit == MediaAdjustments())
-                Spacer()
-                Button("保存", action: save).buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    .disabled(edit == MediaAdjustments() || preview == nil || loadingFrame)
-            }.padding(.horizontal, 14).frame(height: 54)
-            if let source {
-                if verticalSize == .compact {
-                    HStack { canvas; controls(source).frame(maxWidth: 345) }
+            header
+            if source != nil {
+                if compact {
+                    HStack(spacing: 0) {
+                        canvas
+                        ScrollView { controls }.scrollIndicators(.hidden).frame(maxWidth: 355)
+                    }
                 } else {
                     canvas
-                    controls(source).frame(height: 275)
+                    controls
                 }
             } else if initialError {
                 Spacer()
@@ -87,69 +156,81 @@ struct MediaEditor: View {
                 Spacer()
             }
         }
-        .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .disabled(saving)
-        .interactiveDismissDisabled(saving)
-        .edgeBack(enabled: !saving) { stop(); dismiss() }
-        .overlay {
-            if saving {
-                ZStack {
-                    Color.black.opacity(0.58).ignoresSafeArea()
-                    ProgressView("正在保存到系统图库").padding(22)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
-                }
-            }
-        }
-        .task(id: revision) {
-            do {
-                let input = try await EditSource(photo: photo)
-                try Task.checkCancellation()
-                frame = try await input.frame(at: photo.video ? 0 : nil, small: true)
-                source = input
-            } catch {
-                if !Task.isCancelled { problem = error.localizedDescription; initialError = true }
-            }
-        }
-        .task(id: photo.live ? edit.coverTime : position) {
-            guard let source, source.movie != nil else { return }
-            loadingFrame = true
-            do {
-                try await Task.sleep(for: .milliseconds(45))
-                let image = try await source.frame(at: photo.live ? edit.coverTime : position, small: true)
-                try Task.checkCancellation()
-                frame = image
-                loadingFrame = false
-            } catch {
-                if !Task.isCancelled {
-                    loadingFrame = false
-                    if photo.live { edit.coverTime = nil }
-                    problem = error.localizedDescription
-                }
-            }
-        }
-        .task(id: RenderKey(frame: frame, edit: edit)) {
-            guard let frame else { return }
-            let value = edit
-            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
-            let result = await Task.detached(priority: .userInitiated) {
-                let rendered = value.render(frame)
-                return EditSource.context.createCGImage(rendered, from: rendered.extent)
-            }.value
-            if !Task.isCancelled {
-                preview = result
-                if result == nil { problem = "无法渲染预览，请重置后重试。" }
-            }
-        }
-        .onDisappear { stop() }
-        .alert("编辑未完成", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-            Button("知道了", role: .cancel) {}
-        } message: { Text(problem ?? "") }
     }
 
-    private struct RenderKey: Equatable {
-        let frame: CIImage?
-        let edit: MediaAdjustments
+    private var header: some View {
+        HStack(spacing: 9) {
+            Button(action: cancel) { icon("xmark").chrome() }.accessibilityLabel("关闭编辑")
+            if photo.video { resolution } else { historyButtons }
+            Spacer(minLength: 0)
+            Button(action: save) {
+                Text(videoCopy ? "存为视频" : "保存").font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(canSave ? .black : Color(white: 0.74)).frame(minWidth: 62, minHeight: 44)
+                    .padding(.horizontal, videoCopy ? 8 : 0).chrome()
+            }.disabled(!canSave)
+            Menu {
+                Button("重置全部更改", systemImage: "arrow.counterclockwise") {
+                    stop()
+                    history.set(EditSession())
+                    restorePosition()
+                }.disabled(!changed)
+                if photo.live {
+                    Button("恢复原封面", systemImage: "livephoto") {
+                        change { $0.edit.coverTime = nil }
+                        restorePosition()
+                    }.disabled(edit.coverTime == nil)
+                }
+                if movie?.hasSound == true {
+                    Menu("原声音量", systemImage: "speaker.wave.2") {
+                        ForEach([0, 25, 50, 75, 100], id: \.self) { level in
+                            Button("\(level)%") { change { $0.edit.volume = Double(level) / 100 } }
+                        }
+                    }
+                }
+                if photo.video {
+                    Button("另存为新视频", systemImage: "plus.square.on.square") { save(copy: true) }.disabled(!canSave)
+                }
+            } label: { icon("ellipsis").rotationEffect(.degrees(90)).chrome() }.accessibilityLabel("更多编辑选项")
+        }.padding(.horizontal, 12).frame(height: compact ? 50 : 61)
+    }
+
+    private var canSave: Bool { changed && preview != nil && !loadingFrame && !scrubbing && busy == nil }
+
+    private var historyButtons: some View {
+        ForEach([false, true], id: \.self) { redo in
+            let enabled = redo ? history.canRedo : history.canUndo
+            Button {
+                stop()
+                if redo { history.redo() } else { history.undo() }
+                restorePosition()
+            } label: {
+                icon(redo ? "arrow.uturn.forward" : "arrow.uturn.backward")
+                    .foregroundStyle(.black.opacity(enabled ? 1 : 0.23)).chrome(!photo.video)
+            }.disabled(!enabled).accessibilityLabel(redo ? "重做" : "撤销")
+        }
+    }
+
+    private func icon(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 19, weight: .regular)).frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+
+    private var resolution: some View {
+        let original = max(photo.asset.pixelWidth, photo.asset.pixelHeight)
+        let side = edit.maxSide == 0 ? original : edit.maxSide
+        let label = side >= 3840 ? "4K" : side >= 2560 ? "2K" : side >= 1920 ? "1080P" : side >= 1280 ? "720P" : "原画"
+        return Menu {
+            Button("原始分辨率") { binding.maxSide.wrappedValue = 0 }
+            ForEach([3840, 2560, 1920, 1280, 854].filter { $0 < original }, id: \.self) { value in
+                Button([3840: "4K", 2560: "2K", 1920: "1080P", 1280: "720P", 854: "480P"][value]!) {
+                    binding.maxSide.wrappedValue = value
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(edit.maxSide == 854 ? "480P" : label).font(.system(size: 15, weight: .medium))
+                Image(systemName: "arrowtriangle.down.fill").font(.system(size: 7)).foregroundStyle(.gray)
+            }.frame(width: 88, height: 44).chrome()
+        }.accessibilityLabel("视频分辨率")
     }
 
     private var canvas: some View {
@@ -157,186 +238,540 @@ struct MediaEditor: View {
             if let player {
                 MovieSurface(player: player)
                     .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime,
-                                                                      object: player.currentItem)) { _ in stop() }
+                                                                      object: player.currentItem)) { _ in
+                        stop()
+                        seek(edit.start)
+                    }
                     .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime,
                                                                       object: player.currentItem)) { _ in
                         stop()
                         problem = "无法播放当前片段。"
                     }
-            } else if let preview {
-                Image(decorative: preview, scale: 1)
-                    .resizable().scaledToFit()
+            } else if let image = comparing ? original : preview {
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
                     .overlay {
-                        if panel == .crop {
+                        if crop && !comparing { CropBorder(active: dragBase != nil || zoomBase != nil) }
+                    }
+                    .overlay {
+                        if crop || panel == .mark || panel == .watermark || panel == .text {
                             GeometryReader { g in
-                                Path { path in
-                                    for fraction in [1.0 / 3, 2.0 / 3] {
-                                        let x = g.size.width * fraction
-                                        let y = g.size.height * fraction
-                                        path.move(to: CGPoint(x: x, y: 0))
-                                        path.addLine(to: CGPoint(x: x, y: g.size.height))
-                                        path.move(to: CGPoint(x: 0, y: y))
-                                        path.addLine(to: CGPoint(x: g.size.width, y: y))
-                                    }
-                                }.stroke(.white.opacity(0.55), lineWidth: 0.5)
-                            }.border(.white.opacity(0.85), width: 1)
+                                Color.clear.contentShape(Rectangle()).gesture(drawGesture(size: g.size))
+                                    .simultaneousGesture(MagnifyGesture().onChanged { value in
+                                        guard crop else { return }
+                                        if zoomBase == nil { zoomBase = dragBase?.zoom ?? edit.zoom; track(true) }
+                                        binding.zoom.wrappedValue = min(4, max(1, (zoomBase ?? 1) * value.magnification))
+                                    }.onEnded { _ in zoomBase = nil; track(false) })
+                            }
                         }
                     }
+                    .padding(crop ? 21 : 0)
             } else { ProgressView() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .bottomTrailing) {
-            if let source, source.movie != nil {
-                Button { togglePlayback(source) } label: {
-                    Image(systemName: player == nil ? "play.fill" : "pause.fill")
-                        .frame(width: 46, height: 46).background(.thinMaterial, in: Circle())
-                }.buttonStyle(.plain).padding(12).accessibilityLabel(player == nil ? "播放编辑效果" : "停止预览")
-            }
-        }.padding(.vertical, 6)
+        .background(photo.video ? Color(white: 0.92) : .clear)
     }
 
-    private func controls(_ source: EditSource) -> some View {
+    private var controls: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 4) {
-                    switch panel {
-                    case .style:
-                        HStack(spacing: 4) {
-                            ForEach(ToneStyle.allCases, id: \.self) { style in
-                                Button {
-                                    edit.style = style
-                                    if style == .original { edit.strength = 0.8 }
-                                } label: {
-                                    VStack(spacing: 6) {
-                                        StyleSample(image: frame, style: style)
-                                            .frame(height: 65).clipShape(RoundedRectangle(cornerRadius: 9))
-                                            .overlay(RoundedRectangle(cornerRadius: 9)
-                                                .strokeBorder(edit.style == style ? Color.blue : .clear, lineWidth: 2))
-                                        Text(style.rawValue).lineLimit(1).minimumScaleFactor(0.7).font(.caption)
-                                    }.frame(maxWidth: .infinity)
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                        slider("强度", $edit.strength, 0...1).disabled(edit.style == .original)
-                        note("本地调色预设，效果与苹果摄影风格有差异。")
-                    case .adjust:
-                        slider("亮度", $edit.brightness, -0.5...0.5)
-                        slider("对比度", $edit.contrast, 0.5...1.5)
-                        slider("饱和度", $edit.saturation, 0...2)
-                        if !photo.video && !photo.live { note("保存为标准动态范围照片，可在系统照片中还原原片。") }
-                    case .crop:
-                        if !photo.live {
-                            Picker("画幅", selection: $edit.ratio) {
-                                Text("原比例").tag(0.0)
-                                Text("1:1").tag(1.0)
-                                Text("4:5").tag(0.8)
-                                Text("16:9").tag(16.0 / 9)
-                                Text("9:16").tag(9.0 / 16)
-                            }.pickerStyle(.segmented).padding(.bottom, 4)
-                        } else { note("实况保留原比例，静态封面和动态画面会一起裁剪。") }
-                        slider("放大", $edit.zoom, 1...4)
-                        let size = frame?.extent ?? .zero
-                        let cropped = edit.cropRect(size)
-                        slider("左右", $edit.horizontal, 0...1).disabled(cropped.width >= size.width - 0.01)
-                        slider("上下", $edit.vertical, 0...1).disabled(cropped.height >= size.height - 0.01)
-                    case .movie:
-                        let limit = min(0.1, source.duration / 3)
-                        let end = edit.end ?? source.duration
-                        slider("预览", $position, edit.start...end, seconds: true)
-                        slider("起点", Binding(get: { edit.start }, set: { edit.start = $0; position = $0 }),
-                               0...max(0.000001, end - limit), seconds: true)
-                        slider("终点", Binding(get: { end }, set: { edit.end = $0; position = $0 }),
-                               min(edit.start + limit, source.duration - 0.000001)...source.duration, seconds: true)
-                        sound(source)
-                    case .live:
-                        slider("封面", Binding(get: { edit.coverTime ?? min(source.photoTime, source.duration) },
-                                             set: { edit.coverTime = $0 }), 0...source.duration, seconds: true)
-                        Button("使用原封面") { edit.coverTime = nil }.disabled(edit.coverTime == nil)
-                            .font(.subheadline).frame(minHeight: 32)
-                        sound(source)
-                        note("视频帧可能比原封面模糊。更换封面不会改变实况拍摄时间点。")
+            if photo.video { videoBar }
+            else if panel == .live { liveBar }
+            else if !crop { compareBar }
+            Group {
+                switch panel {
+                case .movie, .live: timeline
+                case .crop, .format: CropTools(edit: binding, live: photo.live && !videoCopy, track: track, straighten: straighten)
+                case .adjust: TuningPanel(edit: binding, track: track, enhance: enhance)
+                case .style: filters
+                case .mark:
+                    MarkTray(tool: $tool, ink: $ink, width: $width) { item in
+                        if item == .sticker { stickers = true }
+                        else { entry = ""; askingText = true }
+                    }.frame(minHeight: 124, alignment: .bottom).padding(.bottom, 6)
+                case .smart, .beauty, .text, .watermark, .music: otherTools
+                }
+            }.id(panel).transition(.opacity.combined(with: .offset(y: reduced ? 0 : 6)))
+            if photo.video && (panel != .movie || trimming) {
+                HStack {
+                    Button { select(.movie) } label: { icon("chevron.backward") }.accessibilityLabel("返回视频工具")
+                    Spacer()
+                    Text(panel.rawValue).font(.subheadline.bold())
+                    Spacer()
+                    Button { select(.movie) } label: { icon("checkmark") }.accessibilityLabel("完成")
+                }.padding(.horizontal, 12).frame(height: 56)
+            } else {
+                ToolStrip(video: photo.video, live: photo.live, panel: panel, select: select)
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var compareBar: some View {
+        HStack {
+            Spacer()
+            icon("rectangle.split.2x1").foregroundStyle(.black.opacity(changed ? 1 : 0.24))
+                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in comparing = true }
+                    .onEnded { _ in comparing = false })
+                .accessibilityLabel("按住对比原图").accessibilityAddTraits(.isButton)
+                .accessibilityAction { comparing.toggle() }
+        }.padding(.horizontal, 12).frame(height: 49)
+    }
+
+    private var liveBar: some View {
+        HStack {
+            playback
+            Button(action: mute) { icon(edit.volume == 0 ? "speaker.slash" : "speaker.wave.1") }
+                .disabled(movie?.hasSound != true).opacity(movie?.hasSound == true ? 1 : 0.3)
+                .accessibilityLabel(edit.volume == 0 ? "恢复声音" : "关闭原声")
+            Spacer()
+            Menu {
+                Button("动态照片") {
+                    change { $0.videoCopy = false; $0.edit.start = 0; $0.edit.end = nil }
+                    restorePosition()
+                }
+                Button("另存为视频") { change { $0.videoCopy = true } }
+                Button("使用原封面") { change { $0.edit.coverTime = nil }; restorePosition() }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(videoCopy ? "视频副本" : "动态照片").font(.caption)
+                    Image(systemName: "chevron.up").font(.system(size: 9))
+                }.foregroundStyle(.secondary).padding(.horizontal, 9).frame(height: 27)
+                    .background(.black.opacity(0.055), in: Capsule())
+            }
+        }.padding(.horizontal, 12).frame(height: 46)
+    }
+
+    private var videoBar: some View {
+        HStack(spacing: 8) {
+            playback
+            Button {
+                stop()
+                withAnimation(animation) { trimming.toggle(); panel = .movie }
+            } label: { icon(trimming ? "film" : "timeline.selection") }.accessibilityLabel("切换剪辑时间轴")
+            Spacer()
+            historyButtons
+        }.overlay {
+            HStack(spacing: 7) {
+                Text(clock(max(0, position - edit.start)))
+                Divider().frame(height: 10)
+                Text(clock((edit.end ?? movie?.duration ?? 0) - edit.start))
+            }.font(.system(size: 12, weight: .semibold)).monospacedDigit().padding(.horizontal, 11)
+                .frame(height: 29).background(.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+        }.padding(.horizontal, 12).frame(height: 55).background(Color(white: 0.92))
+    }
+
+    private var playback: some View {
+        Button(action: togglePlayback) { icon(player == nil ? "play" : "pause") }
+            .accessibilityLabel(player == nil ? "播放" : "暂停")
+    }
+
+    private func clock(_ seconds: Double) -> String {
+        String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
+    }
+
+    @ViewBuilder private var timeline: some View {
+        if let movie {
+            VStack(spacing: 6) {
+                if photo.live {
+                    if videoCopy {
+                        Text("剪短后另存为视频，保留原实况").font(.footnote).frame(height: 44)
+                    } else {
+                        Button {
+                            change { $0.edit.coverTime = position }
+                            sampleTime = position
+                        } label: {
+                            Text(edit.coverTime == position ? "已设为封面" : "设为封面")
+                                .font(.system(size: 14, weight: .medium)).padding(.horizontal, 17)
+                                .frame(height: 41).background(.black.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(alignment: .bottom) {
+                                    Rectangle().fill(Color(white: 0.9)).frame(width: 10, height: 10)
+                                        .rotationEffect(.degrees(45)).offset(y: 4)
+                                }
+                        }.disabled(loadingFrame || player != nil)
                     }
-                }.padding(.horizontal, 20).padding(.vertical, 10)
-            }.scrollBounceBehavior(.basedOnSize)
-            Divider()
-            HStack(spacing: 0) {
-                ForEach(panels, id: \.self) { tab in
-                    Button { stop(); panel = tab } label: {
-                        VStack(spacing: 5) {
-                            Image(systemName: tab.icon).font(.system(size: 19))
-                            Text(tab.rawValue).font(.caption)
-                        }.frame(maxWidth: .infinity, minHeight: 60).contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(panel == tab ? Color.accentColor : .secondary)
+                }
+                EditorTimeline(movie: movie, trim: photo.live || trimming, edit: binding, position: position,
+                               seek: scrub, finishSeeking: { seek(position) }, track: track,
+                               mute: mute, append: { stop(); clipPicker = true })
+                    .padding(.horizontal, photo.live || trimming ? 15 : 0)
+                if photo.video && trimming {
+                    HStack {
+                        Text("原声").font(.caption)
+                        Slider(value: binding.volume, in: 0...1, onEditingChanged: track).disabled(!movie.hasSound)
+                        Text("\(Int(edit.volume * 100))%").font(.caption.monospacedDigit())
+                    }.padding(.horizontal)
                 }
             }
+            .padding(.top, photo.video && !trimming ? 42 : 0)
+            .frame(height: photo.live ? 146 : trimming ? 156 : 247, alignment: .top)
         }
-        .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 22))
-        .padding(.horizontal, 8)
-        .onChange(of: edit) { _, _ in stop() }
-        .onChange(of: position) { _, _ in stop() }
     }
 
-    private func note(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    private var filters: some View {
+        VStack(spacing: 5) {
+            Slider(value: binding.strength, in: 0...1, onEditingChanged: track)
+                .padding(.horizontal, 26).disabled(edit.style == .original).accessibilityLabel("滤镜强度")
+            HStack(spacing: 8) {
+                ForEach(ToneStyle.allCases, id: \.self) { style in
+                    Button {
+                        change { $0.edit.style = style; if style == .original { $0.edit.strength = 0.8 } }
+                    } label: {
+                        VStack {
+                            StyleSample(image: frame, style: style)
+                                .frame(height: 58).clipShape(RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(edit.style == style ? Color.orange : .clear, lineWidth: 2))
+                            Text(style.rawValue).font(.caption).lineLimit(1).minimumScaleFactor(0.7)
+                        }
+                    }
+                }
+            }.padding(.horizontal, 12)
+        }.frame(height: 136)
     }
 
-    private func slider(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, seconds: Bool = false) -> some View {
-        HStack(spacing: 8) {
-            Text(name).frame(width: 46, alignment: .leading)
-            Slider(value: value, in: range).accessibilityLabel(name)
-            Text(String(format: seconds ? "%.2fs" : "%.0f%%", value.wrappedValue * (seconds ? 1 : 100)))
-                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
-                .frame(width: seconds ? 74 : 48, alignment: .trailing)
-        }.font(.subheadline).frame(minHeight: 40)
-    }
-
-    @ViewBuilder private func sound(_ source: EditSource) -> some View {
-        if source.hasSound {
-            HStack {
-                slider("音量", $edit.volume, 0...1)
-                Button {
-                    if edit.volume > 0 { beforeMute = edit.volume; edit.volume = 0 }
-                    else { edit.volume = beforeMute }
-                } label: {
-                    Image(systemName: edit.volume == 0 ? "speaker.slash" : "speaker.wave.2")
-                        .frame(width: 38, height: 40)
-                }.accessibilityLabel(edit.volume == 0 ? "恢复声音" : "静音")
+    private var otherTools: some View {
+        VStack(spacing: 10) {
+            switch panel {
+            case .smart:
+                HStack(spacing: 12) {
+                    EditorCard(title: "智能美化", icon: "wand.and.stars", action: enhance)
+                    EditorCard(title: "水平校正", icon: "level", action: straighten)
+                }
+            case .beauty:
+                Text("柔肤").font(.subheadline)
+                EditRuler(name: "柔肤", value: binding.smooth, range: 0...1, track: track)
+            case .music:
+                Button(movie?.music == nil ? "选择本地音乐" : "更换音乐") { musicPicker = true }
+                if movie?.music != nil {
+                    Slider(value: binding.musicVolume, in: 0...1, onEditingChanged: track).accessibilityLabel("音乐音量")
+                    Button("移除音乐") { rebuild(music: nil) }
+                }
+            default:
+                HStack(spacing: 14) {
+                    EditorCard(title: "添加文字", icon: "textformat") { entry = ""; askingText = true }
+                    if panel == .watermark, let date = photo.asset.creationDate {
+                        EditorCard(title: "拍摄日期", icon: "calendar") { addText(date.formatted(date: .numeric, time: .omitted)) }
+                    }
+                }
+                Text("拖动文字可调整位置").font(.footnote).foregroundStyle(.secondary)
             }
-        } else { note("原件没有音轨") }
+        }.padding(.horizontal).frame(height: 136)
     }
 
-    private func togglePlayback(_ source: EditSource) {
-        if player != nil { stop(); return }
-        guard let asset = source.movie else { return }
-        let item = AVPlayerItem(asset: asset)
-        item.videoComposition = edit.composition(for: asset)
-        item.forwardPlaybackEndTime = CMTime(seconds: edit.end ?? source.duration, preferredTimescale: 600)
-        let movie = AVPlayer(playerItem: item)
-        movie.volume = Float(edit.volume)
-        movie.seek(to: CMTime(seconds: edit.start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        player = movie
-        movie.play()
+    private func select(_ next: EditPanel) {
+        stop()
+        comparing = false
+        withAnimation(animation) {
+            trimming = photo.video && next == .movie && panel == .movie && !trimming
+            panel = next
+        }
+        if photo.live && !videoCopy { restorePosition() }
+    }
+
+    private func change(_ apply: (inout EditSession) -> Void) {
+        stop()
+        var next = history.value
+        apply(&next)
+        history.set(next)
+    }
+
+    private func track(_ begin: Bool) {
+        if begin { history.begin() } else { history.finish() }
+    }
+
+    private func restorePosition() {
+        let time = photo.live && !videoCopy ? edit.coverTime ?? source?.photoTime ?? 0 : position
+        position = min(edit.end ?? movie?.duration ?? 0, max(edit.start, time))
+        sampleTime = photo.live && !videoCopy ? edit.coverTime : position
+    }
+
+    private func drawGesture(size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: crop ? 2 : 0, coordinateSpace: .local).onChanged { drag in
+            guard zoomBase == nil, size.width > 0, size.height > 0 else { return }
+            let p = CGPoint(x: min(1, max(0, drag.location.x / size.width)),
+                            y: min(1, max(0, drag.location.y / size.height)))
+            let first = dragBase == nil
+            if first {
+                track(true)
+                dragBase = edit
+                moving = edit.marks.lastIndex { ($0.tool == .text || $0.tool == .sticker) && $0.hits(p) }
+            }
+            guard let initial = dragBase else { return }
+            var next = edit
+            if crop {
+                guard let frame else { return }
+                let box = CGRect(origin: .zero, size: initial.orientedSize(frame.extent.size))
+                let from = drag.startLocation
+                let edgeX = min(from.x, size.width - from.x) < 26
+                let edgeY = min(from.y, size.height - from.y) < 26
+                if edgeX && edgeY {
+                    let dx = drag.translation.width / size.width * (from.x < size.width / 2 ? 1 : -1)
+                    let dy = drag.translation.height / size.height * (from.y < size.height / 2 ? 1 : -1)
+                    if photo.live && !videoCopy {
+                        next.zoom = min(4, max(1, initial.zoom / max(0.25, 1 - (dx + dy) / 2)))
+                    } else {
+                        next.resizeCorner(in: box, left: from.x < size.width / 2, top: from.y < size.height / 2,
+                                          dx: dx, dy: dy, initial: initial)
+                    }
+                } else {
+                    let rect = initial.cropRect(box)
+                    if box.width - rect.width > 0.1 {
+                        let delta = drag.translation.width / size.width * rect.width / (box.width - rect.width)
+                        next.horizontal = min(1, max(0, initial.horizontal - delta))
+                    }
+                    if box.height - rect.height > 0.1 {
+                        let delta = drag.translation.height / size.height * rect.height / (box.height - rect.height)
+                        next.vertical = min(1, max(0, initial.vertical - delta))
+                    }
+                }
+            } else if panel == .mark && tool == .eraser {
+                next.marks.removeAll { $0.hits(p) }
+            } else if let moving, let origin = initial.marks[moving].points.first {
+                next.marks[moving].points = [CGPoint(x: min(1, max(0, origin.x + drag.translation.width / size.width)),
+                                                     y: min(1, max(0, origin.y + drag.translation.height / size.height)))]
+            } else if panel == .mark {
+                if first {
+                    let radius = tool == .mosaic ? max(0.1, width * 5) : tool == .signature ? width * 0.5 : width
+                    next.marks.append(EditorMark(tool: tool, points: [p], color: ink, width: radius))
+                } else if let last = next.marks.indices.last {
+                    if tool == .box { next.marks[last].points = [next.marks[last].points[0], p] }
+                    else { next.marks[last].points.append(p) }
+                }
+            }
+            binding.wrappedValue = next
+        }.onEnded { _ in
+            dragBase = nil
+            moving = nil
+            if zoomBase == nil { track(false) }
+        }
+    }
+
+    private func addText(_ text: String, sticker: Bool = false) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let watermark = panel == .watermark
+        let center = CGPoint(x: watermark ? 0.78 : 0.5, y: watermark ? 0.92 : 0.5)
+        let mark = EditorMark(tool: sticker ? .sticker : .text, points: [center],
+                              color: panel == .mark ? ink : 1, width: sticker ? 0.2 : watermark ? 0.043 : 0.08,
+                              text: String(trimmed.prefix(100)))
+        change { $0.edit.marks.append(mark) }
+    }
+
+    private func enhance() {
+        guard let frame else { return }
+        let average = frame.applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: frame.extent)])
+        var rgba = [UInt8](repeating: 0, count: 4)
+        EditSource.context.render(average, toBitmap: &rgba, rowBytes: 4,
+                                  bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8,
+                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        let luminance = (0.21 * Double(rgba[0]) + 0.72 * Double(rgba[1]) + 0.07 * Double(rgba[2])) / 255
+        change {
+            $0.edit.exposure = min(0.8, max(-0.65, (0.5 - luminance) * 1.8))
+            $0.edit.contrast = 1.05
+            $0.edit.vibrance = 0.25
+            $0.edit.shadows = 0.18
+            $0.edit.sharpness = 0.25
+        }
+    }
+
+    private func straighten() {
+        guard let original else { return }
+        busy = "正在检测水平线"
+        Task {
+            let angle: Double? = await Task.detached {
+                let request = VNDetectHorizonRequest()
+                try? VNImageRequestHandler(cgImage: original).perform([request])
+                return request.results?.first.map { $0.angle * 180 / .pi }
+            }.value
+            busy = nil
+            if let angle { binding.rotation.wrappedValue = max(-45, min(45, angle)) }
+            else { problem = "没有检测到水平线，请使用旋转刻度手动校正。" }
+        }
+    }
+
+    private func cancel() {
+        stop()
+        if changed { discard = true } else { dismiss() }
+    }
+
+    private func mute() {
+        if edit.volume > 0 { beforeMute = edit.volume; binding.volume.wrappedValue = 0 }
+        else { binding.volume.wrappedValue = beforeMute }
+    }
+
+    private func scrub(_ seconds: Double, thumbnail: CGImage?) {
+        if !scrubbing { stop(); scrubbing = true }
+        position = seconds
+        if let thumbnail { frame = CIImage(cgImage: thumbnail) }
+    }
+
+    private func seek(_ seconds: Double) {
+        stop()
+        scrubbing = false
+        position = seconds
+        sampleTime = seconds
+    }
+
+    private func togglePlayback() {
+        if player != nil {
+            let seconds = position
+            seek(seconds)
+            return
+        }
+        guard let movie else { return }
+        let item = AVPlayerItem(asset: movie.asset)
+        let settings = previewEdit
+        item.videoComposition = settings.composition(for: movie.asset)
+        item.audioMix = settings.audioMix(for: audioTracks)
+        let end = edit.end ?? movie.duration
+        item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600)
+        let av = AVPlayer(playerItem: item)
+        let start = position >= end - 0.05 || photo.live ? edit.start : max(edit.start, position)
+        av.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        player = av
+        observer = av.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak av] time in
+            guard let av, player === av, time.seconds.isFinite else { return }
+            position = min(end, max(edit.start, time.seconds))
+        }
+        av.play()
     }
 
     private func stop() {
+        if let observer { player?.removeTimeObserver(observer) }
+        observer = nil
         player?.pause()
         player = nil
     }
 
-    private func save() {
-        guard let source, !saving else { return }
+    private func rebuild(music: EditorFile?, item: PhotosPickerItem? = nil) {
+        guard let movie, let original = source?.movie else { return }
         stop()
-        saving = true
+        busy = item == nil ? "正在更新音乐" : "正在拼接视频"
+        Task {
+            defer { busy = nil; clip = nil }
+            do {
+                let file = try await item?.loadTransferable(type: EditorFile.self)
+                if item != nil && file == nil { throw EditError("无法读取选择的视频。") }
+                let next = try await movie.changing(original: original, append: file, music: music)
+                change {
+                    $0.project = next
+                    if file != nil { $0.edit.end = nil }
+                    if music == nil { $0.edit.musicVolume = 0.45 }
+                }
+                seek(item == nil ? position : movie.duration)
+            } catch { problem = error.localizedDescription }
+        }
+    }
+
+    private func load() async {
+        do {
+            let input = try await EditSource(photo: photo)
+            try Task.checkCancellation()
+            let first = try await input.frame(at: photo.video ? 0 : nil, small: true)
+            try Task.checkCancellation()
+            frame = first
+            position = min(input.duration, max(0, input.photoTime))
+            if let asset = input.movie {
+                base = MovieProject(asset: asset, duration: input.duration, hasSound: input.hasSound)
+            }
+            source = input
+        } catch {
+            if !Task.isCancelled { problem = error.localizedDescription; initialError = true }
+        }
+    }
+
+    private struct FrameKey: Equatable {
+        let movie: MovieProject?
+        let time: Double?
+        let scrubbing: Bool
+    }
+
+    private func sample() async {
+        guard !scrubbing, let movie, let source else { return }
+        loadingFrame = true
+        defer { if !Task.isCancelled { loadingFrame = false } }
+        do {
+            try await Task.sleep(for: .milliseconds(28))
+            let next: CIImage
+            if photo.live && sampleTime == nil { next = try await source.frame(at: nil, small: true) }
+            else { next = try await movie.frame(at: sampleTime ?? position) }
+            try Task.checkCancellation()
+            frame = next
+        } catch { if !Task.isCancelled { problem = error.localizedDescription } }
+    }
+
+    private struct RenderKey: Equatable {
+        let frame: CIImage?
+        let edit: MediaAdjustments
+    }
+
+    private func render() async {
+        guard let frame else { return }
+        let value = previewEdit
+        let needsOriginal = frame != originalFrame
+        let result = await Task.detached(priority: .userInitiated) {
+            let adjusted = value.render(frame)
+            return (EditSource.context.createCGImage(adjusted, from: adjusted.extent),
+                    needsOriginal ? EditSource.context.createCGImage(frame, from: frame.extent) : nil)
+        }.value
+        if !Task.isCancelled {
+            preview = result.0
+            if needsOriginal { original = result.1; originalFrame = frame }
+            if preview == nil { problem = "无法渲染预览，请重置后重试。" }
+        }
+    }
+
+    private func save() { save(copy: videoCopy) }
+    private func save(copy: Bool) {
+        guard let source, canSave else { return }
+        stop()
+        busy = copy ? "正在另存视频" : "正在保存到系统图库"
+        let value = previewEdit
         Task {
             do {
-                try await source.save(edit, photo: photo)
+                try await source.save(value, photo: photo, project: movie, asVideo: copy)
                 await library.refresh()
                 dismiss()
             } catch {
                 problem = error.localizedDescription
-                saving = false
+                busy = nil
             }
         }
+    }
+}
+
+private extension View {
+    func chrome(_ visible: Bool = true) -> some View {
+        background(.white.opacity(visible ? 0.74 : 0), in: Capsule())
+            .shadow(color: .black.opacity(visible ? 0.09 : 0), radius: 9, y: 1)
+    }
+}
+
+private struct CropBorder: View {
+    let active: Bool
+    var body: some View {
+        Canvas { context, size in
+            let bounds = CGRect(origin: .zero, size: size)
+            context.stroke(Path(bounds), with: .color(.white), lineWidth: 2)
+            context.stroke(Path(bounds), with: .color(.black.opacity(0.55)), lineWidth: 0.8)
+            for x in [0.0, size.width] {
+                for y in [0.0, size.height] {
+                    var path = Path()
+                    path.move(to: CGPoint(x: x + (x == 0 ? 14 : -14), y: y))
+                    path.addLine(to: CGPoint(x: x, y: y))
+                    path.addLine(to: CGPoint(x: x, y: y + (y == 0 ? 14 : -14)))
+                    context.stroke(path, with: .color(.black), lineWidth: 3)
+                }
+            }
+            if active {
+                for f in [1.0 / 3, 2.0 / 3] {
+                    var path = Path()
+                    path.move(to: CGPoint(x: size.width * f, y: 0))
+                    path.addLine(to: CGPoint(x: size.width * f, y: size.height))
+                    path.move(to: CGPoint(x: 0, y: size.height * f))
+                    path.addLine(to: CGPoint(x: size.width, y: size.height * f))
+                    context.stroke(path, with: .color(.white.opacity(0.7)), lineWidth: 0.8)
+                }
+            }
+        }.allowsHitTesting(false)
     }
 }
 #endif

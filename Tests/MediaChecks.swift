@@ -145,5 +145,69 @@ struct MediaChecks {
         print("Half volume and muted peaks", level, silent)
         guard (6000...11500).contains(level), silent < 40 else { throw EditError("Unexpected audio levels") }
         print("PASS — volume and mute")
+        var adjusted = MediaAdjustments()
+        adjusted.turns = 1
+        precondition(adjusted.render(sample).extent.size == CGSize(width: 180, height: 320))
+        adjusted.maxSide = 160
+        precondition(adjusted.videoSize(bounds.size) == CGSize(width: 90, height: 160))
+        let rotatedURL = folder.appendingPathComponent("rotated.mov")
+        try await adjusted.exportMovie(clip, duration: 1, to: rotatedURL)
+        let rotated = try await AVAssetImageGenerator(asset: AVURLAsset(url: rotatedURL)).image(at: .zero).image
+        precondition(rotated.width == 90 && rotated.height == 160)
+        adjusted = MediaAdjustments()
+        adjusted.mirrored = true
+        precondition(pixel(adjusted.render(sample), 25)[2] > 235)
+        adjusted.keystoneX = 0.15
+        adjusted.keystoneY = -0.1
+        adjusted.rotation = 12
+        adjusted.highlights = -0.35
+        adjusted.shadows = 0.45
+        adjusted.vibrance = 0.3
+        adjusted.tint = 0.25
+        adjusted.warmth = 0.5
+        adjusted.sharpness = 0.5
+        adjusted.smooth = 0.2
+        adjusted.vignette = 0.2
+        let tuned = adjusted.render(sample)
+        precondition(tuned.extent == bounds && pixel(tuned, 60)[3] == 255)
+        print("PASS — movie resolution, quarter turn, mirror, perspective and detail filters")
+
+        let line = [CGPoint(x: 0.1, y: 5.0 / 6), CGPoint(x: 0.9, y: 5.0 / 6)]
+        adjusted = MediaAdjustments()
+        adjusted.marks = [EditorMark(tool: .pen, points: line, color: 1, width: 0.04)]
+        precondition(pixel(adjusted.render(sample), 60)[1] > 220)
+        adjusted.marks = [EditorMark(tool: .mosaic, points: line, width: 0.12)]
+        let checker = CIFilter(name: "CICheckerboardGenerator", parameters: ["inputWidth": 2.0])!.outputImage!.cropped(to: bounds)
+        let mosaic = adjusted.render(checker)
+        precondition((150...170).contains { pixel(mosaic, $0) != pixel(checker, $0) })
+        precondition(pixel(mosaic, 8) == pixel(checker, 8))
+        adjusted.marks = [EditorMark(tool: .text, points: [CGPoint(x: 0.5, y: 5.0 / 6)], color: 1, width: 0.15, text: "测试")]
+        let caption = adjusted.render(sample)
+        precondition((125...195).contains { pixel(caption, $0)[1] > 125 })
+        print("PASS — ink, mosaic and Chinese caption pixels")
+
+        let project = MovieProject(asset: clip, duration: 1, hasSound: true)
+        let second = try EditorFile(copying: input)
+        let soundtrack = try EditorFile(copying: tone)
+        let joined = try await project.changing(original: clip, append: second, music: soundtrack)
+        guard abs(joined.duration - 2) < 0.08 else { throw EditError("Bad joined duration") }
+        let mixURL = folder.appendingPathComponent("joined.mov")
+        var mix = MediaAdjustments()
+        mix.marks = [EditorMark(tool: .pen, points: line, color: 1, width: 0.05)]
+        mix.volume = 0
+        mix.musicVolume = 0.5
+        try await mix.exportMovie(joined.asset, duration: joined.duration, to: mixURL)
+        let mixed = AVURLAsset(url: mixURL)
+        let captionedMovie = try await AVAssetImageGenerator(asset: mixed).image(at: .zero).image
+        precondition(pixel(CIImage(cgImage: captionedMovie), 80)[1] > 180)
+        let mixedPeak = try await peak(mixed)
+        let joinedDuration = try await mixed.load(.duration).seconds
+        guard (6000...11500).contains(mixedPeak), abs(joinedDuration - 2) < 0.08 else {
+            throw EditError("Unexpected joined movie or soundtrack")
+        }
+        let removed = try await joined.changing(original: clip, music: nil)
+        let originalTracks = try await removed.asset.loadTracks(withMediaType: .audio)
+        precondition(removed.music == nil && originalTracks.count == 1)
+        print("PASS — clip joining, repeated music, separate mute and removal")
     }
 }

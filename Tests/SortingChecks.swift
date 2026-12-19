@@ -107,5 +107,39 @@ struct SortingChecks {
         precondition(selection == ["c"])
         print("PASS — timeline, date search, memories, pinch, selection")
         print("PASS — frozen batches, 10,000 items")
+        let sourceBox = CGRect(x: 0, y: 0, width: 800, height: 600)
+        for left in [false, true] {
+            for top in [false, true] {
+                var crop = MediaAdjustments()
+                crop.resizeCorner(in: sourceBox, left: left, top: top, dx: 0.25, dy: 0.5, initial: MediaAdjustments())
+                let rect = crop.cropRect(sourceBox)
+                precondition(rect == CGRect(x: left ? 200 : 0, y: top ? 0 : 300, width: 600, height: 300))
+            }
+        }
+        print("PASS — free crop anchors all four opposite corners")
+        var history = EditHistory(MediaAdjustments())
+        history.begin()
+        for i in 1...100 {
+            var value = history.value
+            value.rotation = Double(i) * 0.1
+            history.set(value)
+        }
+        history.finish()
+        history.undo()
+        precondition(!history.canUndo && history.value == MediaAdjustments())
+        history.redo()
+        precondition(history.value.rotation == 10 && !history.canRedo)
+        history.undo()
+        var branch = history.value
+        branch.mirrored = true
+        history.set(branch)
+        precondition(!history.canRedo)
+        let mark = EditorMark(tool: .pen, points: [.zero, CGPoint(x: 1, y: 1)])
+        precondition(mark.hits(CGPoint(x: 0.5, y: 0.5)))
+        precondition(!mark.hits(CGPoint(x: 0.1, y: 0.8)))
+        branch.marks = [mark]
+        let decoded = try JSONDecoder().decode(MediaAdjustments.self, from: JSONEncoder().encode(branch))
+        precondition(decoded == branch)
+        print("PASS — continuous undo, redo branching, mark hit testing and edit metadata")
     }
 }
