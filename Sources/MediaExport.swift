@@ -9,42 +9,112 @@ struct EditError: LocalizedError {
     init(_ text: String) { errorDescription = text }
 }
 
+private extension CIImage {
+    func blended(with result: CIImage, amount: Double) -> CIImage {
+        guard amount > 0 else { return self }
+        guard amount < 1 else { return result }
+        return applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: result, kCIInputTimeKey: amount
+        ]).cropped(to: extent)
+    }
+}
+
 extension PhotoLook {
+    // Core Image does not expose the Photos app's photographic style recipes.
     private var recipe: (red: Double, green: Double, blue: Double, contrast: Double, chroma: Double) {
         switch preset {
-        case .amber:    return ( 0.22, -0.04, -0.32,  0.11,  0.06)
-        case .gold:     return ( 0.21,  0.10, -0.22,  0.04,  0.09)
-        case .rose:     return ( 0.24, -0.08,  0.04, -0.08,  0.02)
-        case .coolRose: return ( 0.08, -0.10,  0.21,  0.10, -0.04)
-        case .standard: return ( 0,     0,     0,     0,     0)
-        case .vivid:    return (-0.02,  0.02,  0.06,  0.36,  0.25)
-        case .airy:     return ( 0.14,  0.22,  0.28, -0.16, -0.08)
-        case .quiet:    return (-0.23, -0.04,  0.08,  0.08, -0.25)
-        case .film:     return ( 0.11,  0.01, -0.16, -0.25, -0.32)
+        case .coolRose:    return ( 0.08, -0.10,  0.21,  0.10, -0.04)
+        case .neutral:     return (-0.04, -0.02,  0.00, -0.12, -0.17)
+        case .roseGold:    return ( 0.26,  0.01, -0.07, -0.08,  0.06)
+        case .gold:        return ( 0.21,  0.10, -0.22,  0.04,  0.09)
+        case .amber:       return ( 0.22, -0.04, -0.32,  0.11,  0.06)
+        case .standard:    return ( 0,     0,     0,     0,     0)
+        case .vivid:       return (-0.02,  0.02,  0.06,  0.36,  0.25)
+        case .natural:     return ( 0.09,  0.09,  0.05, -0.06, -0.07)
+        case .luminous:    return ( 0.24,  0.23,  0.15,  0.15,  0.14)
+        case .dramatic:    return (-0.24, -0.20, -0.14,  0.56, -0.20)
+        case .quiet:       return (-0.23, -0.04,  0.08,  0.08, -0.25)
+        case .cozy:        return ( 0.24,  0.04, -0.16, -0.25, -0.12)
+        case .ethereal:    return ( 0.24,  0.30,  0.38, -0.32, -0.22)
+        case .darkMono:    return (-0.32, -0.32, -0.32,  0,     0)
+        case .contrastMono: return ( 0,     0,     0,     0,     0)
         }
     }
 
     func apply(to input: CIImage) -> CIImage {
         guard !isNeutral else { return input }
-        let mix = Double(intensity) / 100
         let base = recipe
         let chroma = Double(color) / 100
-        let saturation = 1 + mix * (base.chroma + chroma * (chroma < 0 ? 1 + base.chroma : 0.72))
+        let saturation = 1 + base.chroma + chroma * (chroma < 0 ? 1 + base.chroma : 0.72)
         // Work in perceptual RGB. The curve x + x(1-x)(a + b(2x-1)) anchors
         // black and white. Limit its slope so extreme settings stay monotonic.
         func curve(_ bias: Double) -> CIVector {
-            let b = mix * base.contrast
+            let b = preset.monochrome ? 0.45 * chroma : base.contrast
             let limit = 0.98 - max(0, b)
-            let a = min(limit, max(-limit, mix * (bias + Double(tone) * 0.0065)))
+            let a = min(limit, max(-limit, bias + Double(tone) * 0.0065))
             return CIVector(x: 0, y: 1 + a - b, z: 3 * b - a, w: -2 * b)
         }
-        return input.applyingFilter("CILinearToSRGBToneCurve")
+        var image = input
+        if preset.monochrome {
+            image = input.applyingFilter(preset == .darkMono ? "CIPhotoEffectMono" : "CIPhotoEffectNoir")
+        }
+        image = image.applyingFilter("CILinearToSRGBToneCurve")
             .applyingFilter("CIColorPolynomial", parameters: [
                 "inputRedCoefficients": curve(base.red), "inputGreenCoefficients": curve(base.green),
                 "inputBlueCoefficients": curve(base.blue)
             ])
-            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: saturation])
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: preset.monochrome ? 0 : saturation])
             .applyingFilter("CISRGBToneCurveToLinear")
+        return input.blended(with: image, amount: Double(intensity) / 100)
+    }
+}
+
+extension AutomaticCorrection {
+    static func analyze(_ image: CIImage) -> AutomaticCorrection? {
+        let filters = image.autoAdjustmentFilters(options: [
+            .enhance: true, .redEye: false, .crop: false, .level: false, .features: []
+        ])
+        // Keep only frame-independent color corrections, never geometry or face edits.
+        let steps = filters.compactMap { filter -> Step? in
+            func number(_ key: String, default fallback: Double = 0) -> Double {
+                guard filter.inputKeys.contains(key) else { return fallback }
+                return (filter.value(forKey: key) as? NSNumber)?.doubleValue ?? fallback
+            }
+            switch filter.name {
+            case "CIVibrance": return .vibrance(number("inputAmount"))
+            case "CIExposureAdjust": return .exposure(number("inputEV"))
+            case "CIHighlightShadowAdjust":
+                return .lighting(highlights: number("inputHighlightAmount", default: 1),
+                                 shadows: number("inputShadowAmount"), radius: number("inputRadius"))
+            case "CIToneCurve":
+                let points = (0...4).compactMap { (filter.value(forKey: "inputPoint\($0)") as? CIVector)?.cgPointValue }
+                return points.count == 5 ? .curve(points) : nil
+            default: return nil
+            }
+        }
+        return steps.isEmpty ? nil : AutomaticCorrection(steps: steps)
+    }
+
+    func apply(to input: CIImage) -> CIImage {
+        guard intensity > 0 else { return input }
+        var image = input
+        for step in steps {
+            switch step {
+            case .vibrance(let amount):
+                image = image.applyingFilter("CIVibrance", parameters: ["inputAmount": amount])
+            case .exposure(let ev):
+                image = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": ev])
+            case .lighting(let highlights, let shadows, let radius):
+                image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                    "inputHighlightAmount": highlights, "inputShadowAmount": shadows, "inputRadius": radius])
+            case .curve(let points):
+                let values = Dictionary(uniqueKeysWithValues: points.enumerated().map {
+                    ("inputPoint\($0.offset)", CIVector(cgPoint: $0.element))
+                })
+                image = image.applyingFilter("CIToneCurve", parameters: values)
+            }
+        }
+        return input.blended(with: image.cropped(to: input.extent), amount: intensity)
     }
 }
 
@@ -92,11 +162,44 @@ extension MediaAdjustments {
 
     private func finish(_ input: CIImage) -> CIImage {
         let size = input.extent.size
-        var image = input
+        var image = automatic?.apply(to: input) ?? input
         if exposure != 0 { image = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": exposure]) }
-        if highlights != 0 || shadows != 0 {
+        if brilliance != 0 {
+            // Lift lower midtones and gently compress highlights, with the inverse for negative values.
+            image = image.applyingFilter("CIToneCurve", parameters: [
+                "inputPoint0": CIVector(x: 0, y: 0),
+                "inputPoint1": CIVector(x: 0.25, y: 0.25 + 0.10 * brilliance),
+                "inputPoint2": CIVector(x: 0.50, y: 0.50 + 0.08 * brilliance),
+                "inputPoint3": CIVector(x: 0.75, y: 0.75 - 0.02 * brilliance),
+                "inputPoint4": CIVector(x: 1, y: 1)
+            ]).applyingFilter("CIVibrance", parameters: ["inputAmount": 0.22 * brilliance])
+        }
+        if highlights < 0 || shadows != 0 {
             image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
-                "inputHighlightAmount": 1 + highlights, "inputShadowAmount": shadows])
+                "inputHighlightAmount": 1 + min(0, highlights), "inputShadowAmount": shadows])
+        }
+        if highlights > 0 {
+            // CIHighlightShadowAdjust tops out at neutral. Lift the upper range in linear RGB.
+            let lift = 0.9 * highlights
+            let channel = CIVector(x: 0, y: 1, z: lift, w: -lift)
+            image = image.applyingFilter("CIColorClamp").applyingFilter("CIColorPolynomial", parameters: [
+                "inputRedCoefficients": channel, "inputGreenCoefficients": channel, "inputBlueCoefficients": channel
+            ])
+        }
+        if brightness != 0 || contrast != 1 || saturation != 1 || blackPoint != 0 {
+            image = image.applyingFilter("CILinearToSRGBToneCurve")
+                .applyingFilter("CIColorControls", parameters: [
+                    kCIInputBrightnessKey: brightness, kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation
+                ])
+            if blackPoint != 0 {
+                // Move the black endpoint while preserving white.
+                let shift = 0.22 * blackPoint
+                let channel = CIVector(x: -shift, y: 1 + shift, z: 0, w: 0)
+                image = image.applyingFilter("CIColorPolynomial", parameters: [
+                    "inputRedCoefficients": channel, "inputGreenCoefficients": channel, "inputBlueCoefficients": channel
+                ])
+            }
+            image = image.applyingFilter("CISRGBToneCurveToLinear")
         }
         if warmth != 0 || tint != 0 {
             image = image.applyingFilter("CITemperatureAndTint", parameters: [
@@ -111,10 +214,17 @@ extension MediaAdjustments {
         if sharpness > 0 {
             image = image.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": sharpness])
         }
-        if vignette > 0 {
-            image = image.applyingFilter("CIVignette", parameters: ["inputIntensity": vignette * 2, "inputRadius": 1])
+        if definition > 0 {
+            let radius = max(1, min(size.width, size.height) * 0.012)
+            image = image.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [
+                kCIInputRadiusKey: radius, kCIInputIntensityKey: definition * 0.85
+            ]).cropped(to: input.extent)
         }
-        image = image.cropped(to: input.extent)
+        if vignette != 0 {
+            image = image.applyingFilter("CIVignette", parameters: [
+                "inputIntensity": vignette * (vignette > 0 ? 1.5 : 0.6), "inputRadius": 1])
+        }
+        image = look.apply(to: image.cropped(to: input.extent))
         guard !marks.isEmpty else { return image }
         return EditorMark.composite(marks, on: image, size: size)
     }
@@ -125,22 +235,9 @@ extension MediaAdjustments {
         let size = outputSize ?? CGSize(width: max(1, rect.width.rounded()), height: max(1, rect.height.rounded()))
         let transform = CGAffineTransform(scaleX: size.width / rect.width, y: size.height / rect.height)
             .translatedBy(x: -rect.minX, y: -rect.minY)
-        var cropped = image.clampedToExtent().transformed(by: transform)
+        let cropped = image.clampedToExtent().transformed(by: transform)
             .cropped(to: CGRect(origin: .zero, size: size))
-        cropped = look.apply(to: cropped)
-        if style != .original && strength > 0 {
-            let (r, g, b) = style.rgb
-            func gain(_ value: Double) -> CGFloat { 1 + strength * (value - 1) }
-            cropped = cropped.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: gain(r), y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: gain(g), z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: gain(b), w: 0)
-            ])
-        }
-        if brightness == 0 && contrast == 1 && saturation == 1 { return finish(cropped) }
-        return finish(cropped.applyingFilter("CIColorControls", parameters: [
-            kCIInputBrightnessKey: brightness, kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation
-        ]))
+        return finish(cropped)
     }
 
     private var withoutCaptions: Self {
@@ -386,7 +483,7 @@ final class EditSource {
         }
         let output = PHContentEditingOutput(contentEditingInput: input)
         output.adjustmentData = PHAdjustmentData(formatIdentifier: "app.shiguang.mediaedit",
-                                                  formatVersion: "2", data: try JSONEncoder().encode(edit))
+                                                  formatVersion: "3", data: try JSONEncoder().encode(edit))
         if photo.live {
             try await saveLive(edit, output)
         } else if let project {

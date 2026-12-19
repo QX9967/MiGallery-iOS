@@ -71,6 +71,7 @@ struct MediaEditor: View {
     private var changed: Bool {
         var value = history.value
         if value.edit.look.isNeutral { value.edit.look = PhotoLook() }
+        if value.edit.autoIntensity == 0 { value.edit.automatic = nil }
         return value != EditSession()
     }
     private var crop: Bool { panel == .crop || panel == .format }
@@ -292,7 +293,7 @@ struct MediaEditor: View {
         VStack(spacing: 0) {
             if photo.video { videoBar }
             else if panel == .live { liveBar }
-            else if !crop { compareBar }
+            if panel == .looks || (!photo.video && panel != .live && !crop) { compareBar }
             Group {
                 switch panel {
                 case .movie, .live: timeline
@@ -301,7 +302,6 @@ struct MediaEditor: View {
                 case .looks:
                     PhotoStylePanel(image: frame, look: binding.look, expanded: $customizingLook,
                                     small: compact || screenRatio > 0.53, track: track)
-                case .style: filters
                 case .mark:
                     MarkTray(tool: $tool, ink: $ink, width: $width) { item in
                         if item == .sticker { stickers = true }
@@ -440,28 +440,6 @@ struct MediaEditor: View {
         }
     }
 
-    private var filters: some View {
-        VStack(spacing: 5) {
-            Slider(value: binding.strength, in: 0...1, onEditingChanged: track)
-                .padding(.horizontal, 26).disabled(edit.style == .original).accessibilityLabel("滤镜强度")
-            HStack(spacing: 8) {
-                ForEach(ToneStyle.allCases, id: \.self) { style in
-                    Button {
-                        change { $0.edit.style = style; if style == .original { $0.edit.strength = 0.8 } }
-                    } label: {
-                        VStack {
-                            StyleSample(image: frame, style: style)
-                                .frame(height: 58).clipShape(RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10)
-                                    .strokeBorder(edit.style == style ? Color.orange : .clear, lineWidth: 2))
-                            Text(style.rawValue).font(.caption).lineLimit(1).minimumScaleFactor(0.7)
-                        }
-                    }
-                }
-            }.padding(.horizontal, 12)
-        }.frame(height: 136)
-    }
-
     private var otherTools: some View {
         VStack(spacing: 10) {
             switch panel {
@@ -555,19 +533,23 @@ struct MediaEditor: View {
     }
 
     private func enhance() {
-        guard let frame else { return }
-        let average = frame.applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: frame.extent)])
-        var rgba = [UInt8](repeating: 0, count: 4)
-        EditSource.context.render(average, toBitmap: &rgba, rowBytes: 4,
-                                  bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8,
-                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-        let luminance = (0.21 * Double(rgba[0]) + 0.72 * Double(rgba[1]) + 0.07 * Double(rgba[2])) / 255
-        change {
-            $0.edit.exposure = min(0.8, max(-0.65, (0.5 - luminance) * 1.8))
-            $0.edit.contrast = 1.05
-            $0.edit.vibrance = 0.25
-            $0.edit.shadows = 0.18
-            $0.edit.sharpness = 0.25
+        if edit.autoIntensity > 0 {
+            change { $0.edit.automatic = nil }
+            return
+        }
+        guard let frame, busy == nil else { return }
+        stop()
+        busy = "正在分析画面"
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                AutomaticCorrection.analyze(frame)
+            }.value
+            busy = nil
+            guard let result else {
+                problem = "当前画面没有可用的自动调节建议。"
+                return
+            }
+            change { $0.edit.automatic = result }
         }
     }
 

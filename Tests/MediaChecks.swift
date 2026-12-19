@@ -89,22 +89,22 @@ struct MediaChecks {
         edit.ratio = 1
         edit.horizontal = 1
         let gray = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: bounds)
-        var samples = Set<[UInt8]>()
-        for style in ToneStyle.allCases {
-            var look = MediaAdjustments()
-            look.style = style
-            samples.insert(pixel(look.render(gray), 20))
-            look.strength = 0
-            precondition(pixel(look.render(gray), 20) == pixel(gray, 20))
-        }
-        precondition(samples.count == ToneStyle.allCases.count)
-        print("PASS — distinct tone styles and zero intensity")
+        precondition(PhotoLook.Preset.allCases.map(\.rawValue) == [
+            "冷调玫瑰色", "中性", "玫瑰金色", "金色", "琥珀色", "标准", "鲜明", "自然",
+            "耀目", "反差色", "安静", "温馨", "飘渺", "暗色黑白", "黑白对比"
+        ])
         let patch = CIImage(color: CIColor(red: 0.58, green: 0.39, blue: 0.27)).cropped(to: bounds)
         var styled = MediaAdjustments()
         var previews = Set<[UInt8]>()
         for preset in PhotoLook.Preset.allCases {
             styled.look = PhotoLook(preset: preset)
-            previews.insert(pixel(styled.render(patch), 30))
+            let rgb = pixel(styled.render(patch), 30)
+            previews.insert(rgb)
+            if preset.monochrome {
+                precondition(abs(Int(rgb[0]) - Int(rgb[2])) <= 1)
+                styled.look.color = 90
+                precondition(pixel(styled.render(patch), 30) != rgb)
+            }
             styled.look.intensity = 0
             precondition(pixel(styled.render(patch), 30) == pixel(patch, 30))
         }
@@ -120,9 +120,11 @@ struct MediaChecks {
         styled.look.color = 100
         let vivid = pixel(styled.render(patch), 20)
         precondition(vivid[0] > pixel(patch, 20)[0] && vivid[2] < pixel(patch, 20)[2])
-        styled.look = PhotoLook(preset: .rose, tone: -30, color: 26, intensity: 65)
+        styled.look = PhotoLook(preset: .roseGold, tone: -30, color: 26, intensity: 65)
         styled.ratio = 1
-        styled.style = .cool
+        styled.brilliance = 0.4
+        styled.blackPoint = 0.2
+        styled.definition = 0.25
         styled.exposure = 0.2
         let preview = pixel(styled.render(patch, outputSize: CGSize(width: 90, height: 90)), 40)
         let jpeg = folder.appendingPathComponent("style.jpg")
@@ -132,6 +134,37 @@ struct MediaChecks {
         let exported = pixel(saved, 80)
         precondition(zip(preview, exported).allSatisfy { abs(Int($0) - Int($1)) < 5 })
         print("PASS — style presets, axes, zero intensity, preview and JPEG", preview, exported)
+        var tuning = MediaAdjustments()
+        tuning.blackPoint = 0.8
+        precondition(pixel(tuning.render(gray), 20)[0] < pixel(gray, 20)[0])
+        tuning.blackPoint = -0.8
+        precondition(pixel(tuning.render(gray), 20)[0] > pixel(gray, 20)[0])
+        tuning = MediaAdjustments()
+        tuning.brilliance = 0.8
+        precondition(pixel(tuning.render(gray), 20)[0] > pixel(gray, 20)[0])
+        tuning.brilliance = -0.8
+        precondition(pixel(tuning.render(gray), 20)[0] < pixel(gray, 20)[0])
+        let light = CIImage(color: CIColor(red: 0.84, green: 0.84, blue: 0.84)).cropped(to: bounds)
+        tuning = MediaAdjustments()
+        tuning.highlights = 1
+        precondition(pixel(tuning.render(light), 20)[0] > pixel(light, 20)[0])
+        tuning.highlights = -1
+        precondition(pixel(tuning.render(light), 20)[0] < pixel(light, 20)[0])
+        let edge = gray.cropped(to: CGRect(x: 0, y: 0, width: 160, height: 180)).composited(over: patch)
+        tuning = MediaAdjustments()
+        tuning.definition = 1
+        precondition(pixel(tuning.render(edge), 159) != pixel(edge, 159))
+        tuning = MediaAdjustments()
+        tuning.exposure = -0.2
+        let manual = pixel(tuning.render(patch), 20)
+        tuning.automatic = AutomaticCorrection.analyze(patch)
+        precondition(tuning.automatic != nil && pixel(tuning.render(patch), 20) != manual)
+        let snapshot = try JSONEncoder().encode(tuning)
+        let decoded = try JSONDecoder().decode(MediaAdjustments.self, from: snapshot)
+        precondition(tuning == decoded)
+        tuning.autoIntensity = 0
+        precondition(pixel(tuning.render(patch), 20) == manual)
+        print("PASS — black point, brilliance, definition and reversible Core Image auto enhancement")
         let cropped = edit.render(sample)
         precondition(cropped.extent.size == CGSize(width: 180, height: 180))
         precondition(pixel(cropped, 5)[0] > 220 && pixel(cropped, 35)[2] > 220)
@@ -170,6 +203,15 @@ struct MediaChecks {
         guard abs(duration - 0.6) < 0.04, frame.extent == cropped.extent,
               pixel(frame,5)[0] > 185, pixel(frame,35)[2] > 185 else { throw EditError("Bad crop or time range") }
         print("PASS — MOV trim, dimensions and crop position")
+        var monochrome = MediaAdjustments()
+        monochrome.look = PhotoLook(preset: .contrastMono)
+        monochrome.brilliance = 0.4
+        let monoURL = folder.appendingPathComponent("mono.mov")
+        try await monochrome.exportMovie(clip, duration: 1, to: monoURL)
+        let monoFrame = try await AVAssetImageGenerator(asset: AVURLAsset(url: monoURL)).image(at: .zero).image
+        let channels = pixel(CIImage(cgImage: monoFrame), 50)
+        precondition(abs(Int(channels[0]) - Int(channels[2])) < 6 && channels[0] > 10)
+        print("PASS — monochrome style and brilliance in movie export")
         let level = try await peak(video)
         edit.volume = 0
         let muted = folder.appendingPathComponent("muted.mov")

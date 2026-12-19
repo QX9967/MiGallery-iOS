@@ -23,7 +23,7 @@ struct PhotoStylePanel: View {
                         readout("色调", "sun.max", $look.tone)
                         StylePad(look: $look, track: track)
                             .frame(width: small ? 136 : 178, height: small ? 136 : 178)
-                        readout("颜色", "paintpalette", $look.color)
+                        readout(look.preset.monochrome ? "对比度" : "颜色", "paintpalette", $look.color)
                     }
                     HStack(spacing: 12) {
                         Text("强度")
@@ -139,8 +139,8 @@ private struct StylePad: View {
         .onChange(of: touching) { _, down in if !down { finish() } }
         .onDisappear { finish() }
         .accessibilityElement(children: .ignore).accessibilityLabel("二维调色板")
-        .accessibilityValue("色调 \(look.tone)，颜色 \(look.color)")
-        .accessibilityHint("左右调颜色，上下调色调，也可分别使用两侧的数值调节")
+        .accessibilityValue("色调 \(look.tone)，\(look.preset.monochrome ? "对比度" : "颜色") \(look.color)")
+        .accessibilityHint("左右和上下拖动，也可分别使用两侧的数值调节")
     }
 
     private func finish() {
@@ -157,13 +157,18 @@ private struct DotGrid: View {
         switch look.preset {
         case .amber: return .orange
         case .gold: return .yellow
-        case .rose: return .pink
+        case .roseGold: return .pink
         case .coolRose: return .purple
         case .standard: return .init(red: 0.42, green: 0.60, blue: 0.77)
         case .vivid: return .indigo
-        case .airy: return .cyan
+        case .ethereal: return .cyan
         case .quiet: return .teal
-        case .film: return .brown
+        case .neutral: return .gray
+        case .natural: return .mint
+        case .luminous: return .yellow
+        case .dramatic: return .blue
+        case .cozy: return .orange
+        case .darkMono, .contrastMono: return .black
         }
     }
 

@@ -4,7 +4,7 @@ import CoreImage
 
 enum EditPanel: String, CaseIterable {
     case looks = "风格"
-    case live = "动态照片", crop = "裁切", adjust = "调节", style = "滤镜"
+    case live = "动态照片", crop = "裁切", adjust = "调节"
     case mark = "标记"
     case movie = "剪辑", music = "音乐", text = "文字", format = "画幅"
 
@@ -13,7 +13,6 @@ enum EditPanel: String, CaseIterable {
         case .looks: return "circle.grid.3x3.fill"
         case .crop: return "crop"
         case .adjust: return "slider.horizontal.3"
-        case .style: return "camera.filters"
         case .mark: return "pencil.and.scribble"
         case .movie: return "scissors"
         case .live: return "livephoto"
@@ -31,8 +30,8 @@ struct ToolStrip: View {
     let select: (EditPanel) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var tabs: [EditPanel] {
-        if video { return [.movie, .music, .text, .format, .adjust, .style] }
-        return (live ? [.live] : []) + [.looks, .crop, .adjust, .style, .mark]
+        if video { return [.movie, .music, .text, .format, .adjust, .looks] }
+        return (live ? [.live] : []) + [.looks, .crop, .adjust, .mark]
     }
 
     var body: some View {
@@ -58,7 +57,7 @@ struct ToolStrip: View {
             .onChange(of: panel) { _, value in
                 withAnimation(reduced ? nil : .snappy(duration: 0.24)) { proxy.scrollTo(value, anchor: .center) }
             }
-        }.frame(maxWidth: video || live ? .infinity : 368).frame(height: 61)
+        }.frame(maxWidth: video || live ? .infinity : 300).frame(height: 61)
     }
 }
 
@@ -147,54 +146,81 @@ struct TuningPanel: View {
         }
     }
 
-    static let groups: [[Control]] = [
-        [Control("曝光", "plusminus.circle", \.exposure, -2...2), Control("亮度", "sun.max", \.brightness, -0.5...0.5),
-         Control("对比度", "circle.lefthalf.filled", \.contrast, 0.5...1.5),
-         Control("高光", "sun.max.fill", \.highlights), Control("阴影", "sun.min", \.shadows)],
-        [Control("饱和度", "drop", \.saturation, 0...2), Control("自然饱和度", "paintpalette", \.vibrance),
-         Control("色温", "thermometer.medium", \.warmth), Control("色调", "eyedropper", \.tint)],
-        [Control("锐化", "triangle", \.sharpness, 0...1.5), Control("降噪", "aqi.medium", \.smooth, 0...1),
-         Control("暗角", "circle.dotted", \.vignette, 0...1)]
+    static let controls = [
+        Control("自动", "wand.and.stars", \.autoIntensity, 0...1),
+        Control("曝光", "plusminus.circle", \.exposure, -2...2),
+        Control("鲜明度", "sun.max.circle", \.brilliance),
+        Control("高光", "sun.max.fill", \.highlights),
+        Control("阴影", "circle.bottomhalf.filled", \.shadows),
+        Control("对比度", "circle.lefthalf.filled", \.contrast, 0.5...1.5),
+        Control("亮度", "sun.max", \.brightness, -0.5...0.5),
+        Control("黑点", "smallcircle.filled.circle", \.blackPoint),
+        Control("饱和度", "drop", \.saturation, 0...2),
+        Control("自然饱和度", "paintpalette", \.vibrance),
+        Control("色温", "thermometer.medium", \.warmth),
+        Control("色调", "eyedropper", \.tint),
+        Control("锐度", "triangle", \.sharpness, 0...1.5),
+        Control("清晰度", "circle.hexagongrid", \.definition, 0...1),
+        Control("噪点消除", "waveform", \.smooth, 0...1),
+        Control("晕影", "circle.dotted", \.vignette)
     ]
     @Binding var edit: MediaAdjustments
     let track: (Bool) -> Void
     let enhance: () -> Void
-    @State private var group = 0
-    @State private var active: Control?
+    @State private var active = controls[1]
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    private func control(_ item: Control, proxy: ScrollViewProxy) -> some View {
+        let selected = active.id == item.id
+        let base = MediaAdjustments()[keyPath: item.key]
+        let amount = (edit[keyPath: item.key] - base) / (item.range.upperBound - base)
+        return Button {
+            active = item
+            if item.key == \.autoIntensity && (selected || edit.autoIntensity == 0) { enhance() }
+            withAnimation(reduced ? nil : .snappy(duration: 0.22)) {
+                proxy.scrollTo(item.id, anchor: .center)
+            }
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    Circle().fill(selected ? Color.black : Color.white)
+                    Image(systemName: item.icon).font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(selected ? .white : .black)
+                    Circle().trim(from: 0, to: min(1, abs(amount)))
+                        .stroke(.orange, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90)).scaleEffect(x: amount < 0 ? -1 : 1, y: 1)
+                        .padding(-3)
+                }.frame(width: 42, height: 42)
+                Text(item.id).font(.system(size: 11, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Color.black : Color.secondary)
+            }.frame(width: 64, height: 78).contentShape(Rectangle())
+        }.accessibilityLabel(item.id).accessibilityValue(String(Int((amount * 100).rounded())))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let active {
-                HStack(spacing: 0) {
-                    Button { self.active = nil } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
-                        .accessibilityLabel("返回调节分类")
-                    EditRuler(name: active.id, value: $edit[dynamicMember: active.key], range: active.range,
-                              neutral: MediaAdjustments()[keyPath: active.key], track: track)
-                    Button { edit[keyPath: active.key] = MediaAdjustments()[keyPath: active.key] } label: {
-                        Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
-                    }.accessibilityLabel("重置" + active.id)
-                }
-            } else {
-                HStack(spacing: 14) {
-                    ForEach(Array(["影调", "颜色", "细节"].enumerated()), id: \.offset) { index, label in
-                        Button(label) { group = index }
-                            .font(.system(size: 14, weight: index == group ? .semibold : .regular))
-                            .foregroundStyle(index == group ? .black : .gray).frame(width: 48, height: 45)
-                    }
-                }
+        VStack(spacing: 7) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 2) {
+                        ForEach(Self.controls) { item in control(item, proxy: proxy).id(item.id) }
+                    }.padding(.horizontal, 9)
+                }.scrollIndicators(.hidden).frame(height: 78)
             }
-            ScrollView(.horizontal) {
-                HStack(spacing: 11) {
-                    if group == 0 {
-                        EditorCard(title: "智能美化", icon: "wand.and.stars") { active = nil; enhance() }
-                    }
-                    ForEach(Self.groups[group]) { item in
-                        EditorCard(title: item.id, icon: item.icon, selected: item.id == active?.id) {
-                            active = item.id == active?.id ? nil : item
-                        }
-                    }
-                }.padding(.horizontal, 14).padding(.vertical, 7)
-            }.scrollIndicators(.hidden).id(group).frame(height: 79)
+            let neutral = MediaAdjustments()[keyPath: active.key]
+            let auto = active.key == \.autoIntensity
+            HStack(spacing: 0) {
+                EditRuler(name: active.id, value: $edit[dynamicMember: active.key], range: active.range,
+                          neutral: neutral, factor: 100 / (active.range.upperBound - neutral), track: track)
+                    .id(active.id).disabled(auto && edit.automatic == nil)
+                    .opacity(auto && edit.automatic == nil ? 0.35 : 1)
+                Button {
+                    if auto { edit.automatic = nil }
+                    else { edit[keyPath: active.key] = neutral }
+                } label: {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+                }.accessibilityLabel("重置" + active.id).disabled(edit[keyPath: active.key] == neutral)
+            }.padding(.horizontal, 10)
         }
     }
 }
@@ -291,8 +317,7 @@ struct CropTools: View {
 
 struct StyleSample: View {
     let image: CIImage?
-    var style: ToneStyle = .original
-    var preset: PhotoLook.Preset = .standard
+    let preset: PhotoLook.Preset
     @State private var thumbnail: CGImage?
     var body: some View {
         Color.gray.opacity(0.16).overlay {
@@ -300,7 +325,6 @@ struct StyleSample: View {
         }.clipped().task(id: image) {
             guard let image else { return }
             var value = MediaAdjustments()
-            value.style = style
             value.look = PhotoLook(preset: preset)
             value.ratio = 1
             let adjusted = value.render(image, outputSize: CGSize(width: 150, height: 150))

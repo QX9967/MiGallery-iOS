@@ -197,9 +197,11 @@ struct EditorMark: Codable, Equatable {
 
 struct PhotoLook: Codable, Equatable {
     enum Preset: String, CaseIterable, Codable {
-        case amber = "琥珀", gold = "金色", rose = "玫瑰", coolRose = "冷玫瑰"
-        case standard = "标准"
-        case vivid = "鲜明", airy = "通透", quiet = "静谧", film = "复古"
+        case coolRose = "冷调玫瑰色", neutral = "中性", roseGold = "玫瑰金色", gold = "金色", amber = "琥珀色"
+        case standard = "标准", vivid = "鲜明", natural = "自然", luminous = "耀目", dramatic = "反差色"
+        case quiet = "安静", cozy = "温馨", ethereal = "飘渺", darkMono = "暗色黑白", contrastMono = "黑白对比"
+
+        var monochrome: Bool { self == .darkMono || self == .contrastMono }
     }
 
     var preset: Preset = .standard
@@ -223,13 +225,33 @@ struct PhotoLook: Codable, Equatable {
     }
 }
 
+// Retain the adjustments from one reference frame for stable video and Live Photo playback.
+struct AutomaticCorrection: Codable, Equatable {
+    enum Step: Codable, Equatable {
+        case vibrance(Double)
+        case curve([CGPoint])
+        case lighting(highlights: Double, shadows: Double, radius: Double)
+        case exposure(Double)
+    }
+    let steps: [Step]
+    var intensity = 1.0
+}
+
 struct MediaAdjustments: Codable, Equatable {
     var turns = 0
     var mirrored = false
     var rotation = 0.0
     var keystoneX = 0.0
     var keystoneY = 0.0
+    var automatic: AutomaticCorrection?
+    var autoIntensity: Double {
+        get { automatic?.intensity ?? 0 }
+        set { automatic?.intensity = newValue }
+    }
     var exposure = 0.0
+    var brilliance = 0.0
+    var blackPoint = 0.0
+    var definition = 0.0
     var highlights = 0.0
     var shadows = 0.0
     var warmth = 0.0
@@ -247,9 +269,6 @@ struct MediaAdjustments: Codable, Equatable {
     var zoom = 1.0
     var horizontal = 0.5
     var vertical = 0.5
-    var style = ToneStyle.original
-    var strength = 0.8
-    // Optional so edits made before the style panel still decode.
     private var photographicStyle: PhotoLook?
     var look: PhotoLook {
         get { photographicStyle ?? PhotoLook() }
@@ -356,19 +375,6 @@ struct SweepSelection {
                 visited.insert(id)
                 if adding { selection.insert(id) } else { selection.remove(id) }
             }
-        }
-    }
-}
-
-enum ToneStyle: String, CaseIterable, Codable {
-    case original = "原片", amber = "琥珀色", gold = "金色", cool = "冷调", rose = "玫瑰色"
-    var rgb: (Double, Double, Double) {
-        switch self {
-        case .original: return (1, 1, 1)
-        case .amber: return (1.18, 0.97, 0.70)
-        case .gold: return (1.13, 1.06, 0.76)
-        case .cool: return (0.81, 1.01, 1.19)
-        case .rose: return (1.17, 0.87, 1.03)
         }
     }
 }
