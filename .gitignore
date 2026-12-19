@@ -16,3 +16,8 @@ build/
 *.key
 *.pem
 .env*
+
+# Local design references and handover
+*.apk
+/效果图/
+/*-交接文档.md
