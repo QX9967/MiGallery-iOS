@@ -5,29 +5,37 @@ if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 developer="${DEVELOPER_DIR:-$(xcode-select -p)}"
-name='MiGallery - iPhone 16 Pro'
 build="$PWD/.build/simulator"
 mkdir -p "$build"
 
-# Only use our own simulator. Never install on a physical device.
-udid="$(xcrun simctl list devices available -j | python3 -c '
+# Versions alone are ambiguous. Some iOS images support only one model.
+name='MiGallery - iPhone 16 Pro'
+kind='com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro'
+choice="$(xcrun simctl list -j | python3 -c '
 import json, sys
-devices = json.load(sys.stdin)["devices"]
-for runtime, group in devices.items():
-    if ".iOS-" not in runtime:
+data = json.load(sys.stdin)
+name, kind = sys.argv[1:]
+choices = []
+for runtime in data["runtimes"]:
+    rid = runtime["identifier"]
+    if not runtime.get("isAvailable") or ".iOS-" not in rid:
         continue
-    for device in group:
-        if device["name"] == sys.argv[1] and device["isAvailable"]:
-            print(device["udid"])
-            sys.exit(0)
-' "$name")"
+    if not any(model["identifier"] == kind for model in runtime.get("supportedDeviceTypes", [])):
+        continue
+    version = tuple(map(int, runtime["version"].split(".")))
+    existing = next((device["udid"] for device in data["devices"].get(rid, [])
+                     if device.get("isAvailable") and device["name"] == name
+                     and device.get("deviceTypeIdentifier") == kind), "")
+    choices.append((bool(existing), version, rid, existing))
+if not choices:
+    sys.exit("没有可用于 iPhone 16 Pro 的运行时。请在 Xcode → Settings → Components 安装支持此机型的 iOS 模拟器，例如 iOS 26.5。")
+_, _, runtime, udid = max(choices)
+print(runtime + "|" + udid)
+' "$name" "$kind")"
+IFS='|' read -r runtime udid <<< "$choice"
 if [[ -z "$udid" ]]; then
-    if ! xcrun simctl list runtimes available | grep -q '^iOS '; then
-        echo '尚未检测到 iOS 运行时，请在 Xcode → Settings → Components 安装或等待安装完成。'
-        exit 1
-    fi
-    echo '正在创建专用模拟 iPhone…'
-    udid="$(xcrun simctl create "$name" com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro)"
+    echo "正在创建 $name…"
+    udid="$(xcrun simctl create "$name" "$kind" "$runtime")"
 fi
 
 echo "正在启动 $name…"
