@@ -8,6 +8,16 @@ private struct EditSession: Equatable {
     var edit = MediaAdjustments()
     var project: MovieProject?
     var videoCopy = false
+
+    var comparable: Self {
+        var value = self
+        if value.edit.look.isNeutral {
+            value.edit.look = PhotoLook()
+            value.edit.styleResponse = nil
+        }
+        if value.edit.autoIntensity == 0 { value.edit.setAutomatic(nil) }
+        return value
+    }
 }
 
 struct MediaEditor: View {
@@ -70,12 +80,8 @@ struct MediaEditor: View {
         Binding(get: { edit }, set: { new in change { $0.edit = new } })
     }
     private var movie: MovieProject? { history.value.project ?? base }
-    private var changed: Bool {
-        var value = history.value
-        if value.edit.look.isNeutral { value.edit.look = PhotoLook() }
-        if value.edit.autoIntensity == 0 { value.edit.setAutomatic(nil) }
-        return value != EditSession()
-    }
+    private var initialSession: EditSession { EditSession(edit: source?.savedEdit ?? MediaAdjustments()) }
+    private var changed: Bool { history.value.comparable != initialSession.comparable }
     private var crop: Bool { panel == .crop || panel == .format }
     private var compact: Bool { verticalSize == .compact }
     private var videoCopy: Bool { history.value.videoCopy || (photo.live && (edit.start > 0 || edit.end != nil)) }
@@ -179,25 +185,26 @@ struct MediaEditor: View {
     }
 
     private var header: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: photo.canRestore ? 5 : 9) {
             Button(action: cancel) { icon("xmark").chrome() }.accessibilityLabel("关闭编辑")
             if photo.video { resolution } else { historyButtons }
             Spacer(minLength: 0)
+            if photo.canRestore {
+                RestoreOriginalButton(photo: photo) {
+                    stop()
+                    restoreTarget = photo
+                }
+                Spacer(minLength: 0)
+            }
             Button(action: save) {
                 Text(videoCopy ? "存为视频" : "保存").font(.system(size: 16, weight: .medium))
                     .foregroundStyle(canSave ? .black : Color(white: 0.74)).frame(minWidth: 62, minHeight: 44)
                     .padding(.horizontal, videoCopy ? 8 : 0).chrome()
             }.disabled(!canSave)
             Menu {
-                if photo.canRestore {
-                    Button(photo.restoreTitle, systemImage: "arrow.uturn.backward") {
-                        stop()
-                        restoreTarget = photo
-                    }
-                }
                 Button("重置全部更改", systemImage: "arrow.counterclockwise") {
                     stop()
-                    history.set(EditSession())
+                    history.set(initialSession)
                     restorePosition()
                 }.disabled(!changed)
                 if photo.live {
@@ -645,13 +652,17 @@ struct MediaEditor: View {
             try Task.checkCancellation()
             let first = try await input.frame(at: photo.video ? 0 : nil, small: true)
             try Task.checkCancellation()
+            let prior = input.savedEdit
             let response = await Task.detached(priority: .userInitiated) {
-                StyleStatistics.analyze(first, context: EditSource.context)?.response
+                prior.styleResponse ?? StyleStatistics.analyze(first, context: EditSource.context)?.response
             }.value
             try Task.checkCancellation()
+            // The saved recipe is the starting point, not an undoable change.
+            history = EditHistory(EditSession(edit: prior))
             styleResponse = response
             frame = first
-            position = min(input.duration, max(0, input.photoTime))
+            sampleTime = prior.coverTime
+            position = min(input.duration, max(0, prior.coverTime ?? input.photoTime))
             if let asset = input.movie {
                 base = MovieProject(asset: asset, duration: input.duration, hasSound: input.hasSound)
             }

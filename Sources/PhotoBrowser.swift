@@ -5,6 +5,21 @@ import PhotosUI
 import AVKit
 #endif
 
+struct RestoreOriginalButton: View {
+    let photo: Photo
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(photo.restoreTitle)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color(red: 0.62, green: 0.08, blue: 0.13))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+    }
+}
+
 struct RestoreOriginal: ViewModifier {
     @Binding var target: Photo?
     var onSuccess: () -> Void = {}
@@ -208,6 +223,12 @@ struct PhotoBrowser: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if canEdit, let current, current.canRestore {
+                    RestoreOriginalButton(photo: current) {
+                        pauseMedia()
+                        restoreTarget = current
+                    }.disabled(changingPage || library.loading)
+                }
                 if current?.live == true {
                     Button { playing.toggle() } label: {
                         Image(systemName: playing ? "stop" : "play").frame(width: 44, height: 44)
@@ -431,12 +452,6 @@ struct PhotoBrowser: View {
                 Menu {
                     Button("添加到", systemImage: "plus.circle") { adding = AssetBatch([id]) }
                     Button("详情", systemImage: "info.circle") { details = true }
-                    if canEdit, let current, current.canRestore {
-                        Button(current.restoreTitle, systemImage: "arrow.uturn.backward") {
-                            pauseMedia()
-                            restoreTarget = current
-                        }
-                    }
                 } label: { tool("更多", "ellipsis.circle") }.menuStyle(.button).menuIndicator(.hidden)
             }
         }.buttonStyle(.plain).foregroundStyle(.primary)

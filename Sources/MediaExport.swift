@@ -405,6 +405,29 @@ extension EditorMark {
     }
 }
 
+// PhotoKit only supplies the unrendered base when we can replay the entire
+// recipe. Movie projects can include external clips and audio not in this data.
+extension MediaAdjustments {
+    private static let adjustmentID = "app.shiguang.mediaedit"
+    private static let adjustmentVersion = "5"
+
+    func adjustmentData() throws -> PHAdjustmentData {
+        PHAdjustmentData(formatIdentifier: Self.adjustmentID, formatVersion: Self.adjustmentVersion,
+                         data: try JSONEncoder().encode(self))
+    }
+
+    static func savedPhotoEdit(_ record: PHAdjustmentData) -> Self? {
+        guard record.formatIdentifier == adjustmentID, record.formatVersion == adjustmentVersion,
+              let edit = try? JSONDecoder().decode(Self.self, from: record.data),
+              (0...3).contains(edit.turns), (1...4).contains(edit.zoom),
+              edit.ratio == 0 || (0.001...1000).contains(edit.ratio),
+              (0...1).contains(edit.horizontal), (0...1).contains(edit.vertical),
+              edit.start == 0, edit.end == nil,
+              edit.marks.allSatisfy({ EditorMark.inks.indices.contains($0.color) }) else { return nil }
+        return edit
+    }
+}
+
 #if os(iOS)
 private final class PairedClip {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
@@ -425,6 +448,7 @@ private final class PairedClip {
 final class EditSource {
     static let context = CIContext(options: [.cacheIntermediates: false])
     let input: PHContentEditingInput
+    let savedEdit: MediaAdjustments
     let movie: AVAsset?
     let duration: Double
     let hasSound: Bool
@@ -436,7 +460,8 @@ final class EditSource {
         guard photo.asset.canPerform(.content) else { throw EditError("系统未允许编辑这项内容。") }
         let options = PHContentEditingInputRequestOptions()
         options.isNetworkAccessAllowed = true
-        options.canHandleAdjustmentData = { _ in false }
+        let isPhoto = !photo.video
+        options.canHandleAdjustmentData = { isPhoto && MediaAdjustments.savedPhotoEdit($0) != nil }
         let source: PHContentEditingInput = try await withCheckedThrowingContinuation { continuation in
             photo.asset.requestContentEditingInput(with: options) { result, info in
                 if let result { continuation.resume(returning: result) }
@@ -446,6 +471,7 @@ final class EditSource {
         }
         try Task.checkCancellation()
         input = source
+        savedEdit = isPhoto ? source.adjustmentData.flatMap(MediaAdjustments.savedPhotoEdit) ?? MediaAdjustments() : MediaAdjustments()
         if photo.live {
             guard let live = source.livePhoto, let context = PHLivePhotoEditingContext(livePhotoEditingInput: source)
             else { throw EditError("无法读取完整实况，已停止编辑以保留动态内容。") }
@@ -511,8 +537,7 @@ final class EditSource {
             return
         }
         let output = PHContentEditingOutput(contentEditingInput: input)
-        output.adjustmentData = PHAdjustmentData(formatIdentifier: "app.shiguang.mediaedit",
-                                                  formatVersion: "5", data: try JSONEncoder().encode(edit))
+        output.adjustmentData = try edit.adjustmentData()
         if photo.live {
             try await saveLive(edit, output)
         } else if let project {

@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import ImageIO
+import Photos
 
 // Runs on macOS with synthetic frames and temporary files only.
 @main
@@ -227,6 +228,32 @@ struct MediaChecks {
         precondition(tuning == baseline)
         precondition(pixel(tuning.render(patch), 20) == manual)
         print("PASS — black point, brilliance, definition and reversible Core Image auto enhancement")
+        var prior = styled
+        prior.setAutomatic(full.automatic)
+        prior.setManual(\.exposure, value: 0.42)
+        prior.zoom = 2
+        prior.horizontal = 0.8
+        prior.vertical = 0.7
+        let record = try prior.adjustmentData()
+        var resumed = MediaAdjustments.savedPhotoEdit(record)!
+        precondition(resumed == prior && resumed.cropRect(bounds) == prior.cropRect(bounds))
+        resumed.resizeCorner(in: bounds, left: true, top: true, dx: -0.3, dy: -0.3, initial: prior)
+        precondition(resumed.cropRect(bounds).contains(prior.cropRect(bounds).insetBy(dx: 0.01, dy: 0.01)))
+        precondition(resumed.render(sample).extent.width > prior.render(sample).extent.width)
+        let expandedRecord = try resumed.adjustmentData()
+        var reopened = MediaAdjustments.savedPhotoEdit(expandedRecord)!
+        precondition(reopened == resumed)
+        reopened.resetCrop()
+        prior.resetCrop()
+        precondition(reopened == prior && reopened.exposure == 0.42 && reopened.automatic != nil)
+        precondition(pixel(reopened.render(sample), 20) == pixel(prior.render(sample), 20))
+        for (identifier, version, data) in [("other.app", "5", record.data),
+                                             (record.formatIdentifier, "99", record.data),
+                                             (record.formatIdentifier, "5", Data("{}".utf8))] {
+            let unsupported = PHAdjustmentData(formatIdentifier: identifier, formatVersion: version, data: data)
+            precondition(MediaAdjustments.savedPhotoEdit(unsupported) == nil)
+        }
+        print("PASS — reopen saved crop, expand, resave, retain style and tuning, reject incompatible records")
         let cropped = edit.render(sample)
         precondition(cropped.extent.size == CGSize(width: 180, height: 180))
         precondition(pixel(cropped, 5)[0] > 220 && pixel(cropped, 35)[2] > 220)
