@@ -6,23 +6,11 @@ import AVFoundation
 import UniformTypeIdentifiers
 #endif
 
-// Updating visible hit regions while scrolling should not rebuild the timeline.
-final class TileHitMap {
-    var frames: [String: CGRect] = [:]
-}
-
-struct TileFrames: PreferenceKey {
-    static let defaultValue = [String: CGRect]()
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
-    }
-}
-
 #if os(iOS)
 // Installed on the containing scroll view only while selecting. A vertical
 // gesture fails immediately so the scroll view can continue scrolling.
 struct SweepHost: UIViewRepresentable {
-    let hitMap: TileHitMap
+    let hitMap: ThumbnailLocations
     @Binding var selection: Set<String>
     let reserveEdge: Bool
 

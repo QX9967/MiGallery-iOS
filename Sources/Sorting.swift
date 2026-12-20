@@ -44,6 +44,12 @@ struct ThumbnailZoom {
     func side(in width: Double) -> Double {
         max(1, (width + Self.gap) * fraction - Self.gap)
     }
+
+    // Use stable size buckets to reuse decoded images throughout a pinch.
+    func pixelSide(width: Double, displayScale: Double) -> Int {
+        let pixels = side(in: width) * displayScale
+        return [128, 224, 320, 448, 640].first { Double($0) >= pixels } ?? 768
+    }
 }
 
 enum MovieScrub {

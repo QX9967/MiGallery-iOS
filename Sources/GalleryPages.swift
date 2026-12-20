@@ -211,6 +211,18 @@ struct ThumbnailRects: PreferenceKey {
     @ObservationIgnored var frames = [String: CGRect]()
     @ObservationIgnored var viewport = CGRect.zero
     @ObservationIgnored var origin = CGPoint.zero
+    @ObservationIgnored private var lastMove: TimeInterval?
+
+    @MainActor func updateOrigin(_ point: CGPoint) {
+        #if os(iOS)
+        let now = CACurrentMediaTime()
+        if let lastMove, abs(point.y - origin.y) > 1200 * max(now - lastMove, 1.0 / 120) {
+            ThumbnailLoader.shared.scrollingQuickly()
+        }
+        lastMove = now
+        #endif
+        origin = point
+    }
 
     // Timeline frames are grid-local. Only one offset changes on scroll.
     // Album and map overlays already use global frames and a zero origin.

@@ -76,7 +76,6 @@ struct PhotoBrowser: View {
     @State private var index: Int
     @State private var landing: PreviewLanding?
     @State private var closing = false
-    @State private var adding: AssetBatch?
     @State private var expanded = false
     @State private var playing = false
     @State private var immersive = false
@@ -135,7 +134,7 @@ struct PhotoBrowser: View {
             if selecting, let current, current.video { movie.toggle(current, library: library) }
         }
         .onChange(of: phase) { _, next in if next == .background { pauseMedia() } }
-        .onChange(of: details || sharing || editing != nil || adding != nil) { _, shown in
+        .onChange(of: details || sharing || editing != nil) { _, shown in
             if shown { pauseMedia() }
         }
         .onChange(of: current?.asset.modificationDate) { _, _ in movie.reset() }
@@ -146,7 +145,7 @@ struct PhotoBrowser: View {
             }
         }
         #endif
-        .edgeBack(enabled: !library.saving && !details && editing == nil && adding == nil) { close() }
+        .edgeBack(enabled: !library.saving && !details && editing == nil) { close() }
         .disabled(library.saving || closing)
         .onAppear {
             guard !expanded else { return }
@@ -155,8 +154,7 @@ struct PhotoBrowser: View {
             }
         }
         .sheet(isPresented: $details) { if let current { PhotoDetails(photo: current) } }
-        .sheet(item: $adding) { batch in AlbumPicker(batch: batch) }
-        .alert("操作未完成", isPresented: Binding(get: { adding == nil && library.message != nil },
+        .alert("操作未完成", isPresented: Binding(get: { !details && library.message != nil },
                                                set: { if !$0 { library.message = nil } })) {
             Button("知道了", role: .cancel) { library.message = nil }
         } message: { Text(library.message ?? "") }
@@ -426,45 +424,55 @@ struct PhotoBrowser: View {
     private var toolbar: some View {
         HStack(spacing: 0) {
             if !selecting {
-                Button { sharing = true } label: { tool("发送", "square.and.arrow.up") }
-                if canEdit {
-                    Button { pauseMedia(); editing = current } label: {
-                        let video = current?.video == true
-                        tool(video ? "剪辑" : "编辑", video ? "scissors" : "slider.horizontal.3")
+                tool("发送", "square.and.arrow.up") { sharing = true }
+                    .background(toolbarFill, in: Circle())
+                Spacer(minLength: 8)
+            }
+            HStack(spacing: 6) {
+                let liked = current?.favorite == true
+                tool(liked ? "取消收藏" : "收藏", liked ? "heart.fill" : "heart") {
+                    if let current { Task { await library.toggleFavorite(current) } }
+                }.disabled(library.loading)
+                if !selecting {
+                    tool("详情", "info.circle") { details = true }
+                    if canEdit {
+                        tool(current?.video == true ? "剪辑" : "编辑", "slider.horizontal.3") {
+                            pauseMedia()
+                            editing = current
+                        }
                     }
                 }
             }
-            Button {
-                if let current { Task { await library.toggleFavorite(current) } }
-            } label: {
-                let liked = current?.favorite == true
-                tool(liked ? "取消收藏" : "收藏", liked ? "heart.fill" : "heart").foregroundStyle(liked ? Color.red : .primary)
-            }.disabled(library.loading)
+            .padding(.horizontal, selecting ? 0 : 8)
+            .background(toolbarFill, in: Capsule())
             if !selecting {
-                Button {
+                Spacer(minLength: 8)
+                tool("删除", "trash") {
                     let ids = [id]
                     pauseMedia()
                     Task {
                         if await library.apply(ids, to: .delete) { close() }
                     }
-                } label: { tool("删除", "trash") }
+                }
                 .disabled(library.loading)
-                Menu {
-                    Button("添加到", systemImage: "plus.circle") { adding = AssetBatch([id]) }
-                    Button("详情", systemImage: "info.circle") { details = true }
-                } label: { tool("更多", "ellipsis.circle") }.menuStyle(.button).menuIndicator(.hidden)
+                .background(toolbarFill, in: Circle())
             }
-        }.buttonStyle(.plain).foregroundStyle(.primary)
-            .disabled(current == nil || changingPage)
-            .padding(.horizontal, 7).frame(width: selecting ? 104 : nil)
-            .background(.white.opacity(0.81), in: Capsule()).floatingSurface().padding(.horizontal, 24)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color(red: 0, green: 0.478, blue: 1))
+        .disabled(current == nil || changingPage)
+        .frame(maxWidth: 336)
+        .padding(.horizontal, 16)
     }
 
-    private func tool(_ title: String, _ icon: String) -> some View {
-        VStack(spacing: 4) {
-            Image(systemName: icon).font(.system(size: 21))
-            Text(title).font(.system(size: 11, weight: .medium))
-        }.frame(maxWidth: .infinity, minHeight: 56).contentShape(Rectangle())
+    private var toolbarFill: Color { Color(white: 0.955).opacity(0.96) }
+
+    private func tool(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 22, weight: .regular))
+                .frame(width: 44, height: 44).contentShape(Circle())
+        }.accessibilityLabel(title)
     }
 }
 

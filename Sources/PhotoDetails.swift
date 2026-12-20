@@ -66,6 +66,7 @@ struct PhotoDetails: View {
     @State private var metadata = MediaMetadata()
     @State private var loading = true
     @State private var mapVisible = false
+    @State private var adding: AssetBatch?
 
     private var date: String {
         guard let date = photo.asset.creationDate else { return "日期未知" }
@@ -95,6 +96,9 @@ struct PhotoDetails: View {
                             .font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                     Spacer()
+                    Button { adding = AssetBatch([photo.id]) } label: {
+                        Image(systemName: "plus.circle").font(.title3).frame(width: 44, height: 44)
+                    }.accessibilityLabel("添加到")
                     Button { dismiss() } label: {
                         Image(systemName: "xmark").font(.subheadline.bold())
                             .frame(width: 32, height: 32).background(.secondary.opacity(0.12), in: Circle())
@@ -134,6 +138,7 @@ struct PhotoDetails: View {
             }.padding(20).padding(.top, 12)
         }
         .background(Color.galleryCanvas.ignoresSafeArea())
+        .sheet(item: $adding) { batch in AlbumPicker(batch: batch) }
         .task(id: photo.id) {
             metadata = await MediaMetadata.read(photo)
             loading = false

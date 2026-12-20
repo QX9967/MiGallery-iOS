@@ -60,7 +60,7 @@ struct ShiguangApp: App {
         WindowGroup {
             GalleryFlow().environmentObject(library).tint(.blue)
                 #if os(iOS)
-                .onChange(of: library.status) { _, _ in ThumbnailCache.images.removeAllObjects() }
+                .onChange(of: library.status) { _, _ in ThumbnailLoader.shared.clear() }
                 #endif
                 .onChange(of: phase, initial: true) { _, next in
                     if next == .active && !library.loading { Task { await library.refresh() } }
@@ -114,7 +114,7 @@ struct Gallery: View {
     @State private var timelineCache = TimelineCache()
     @State private var creating = false
     @State private var sharing = false
-    @State private var hitMap = TileHitMap()
+    @Environment(\.displayScale) private var displayScale
     @Namespace private var gridSpace
     private var scope: Scope { if case .category(let value) = page { return value }; return .all }
     private var albumID: String? { if case .album(let id) = page { return id }; return nil }
@@ -425,23 +425,20 @@ struct Gallery: View {
                                    detail: searching ? "试试海、猫、日落、日期或收藏。" : "切换分类或下拉刷新图库。")
                             .padding(.top, 60)
                     }
-                    timelineGrid(groups, columns: columns, layout: layout)
+                    timelineGrid(groups, columns: columns, layout: layout,
+                                 thumbnailSide: layout.pixelSide(width: gridWidth, displayScale: displayScale))
                         .coordinateSpace(name: gridSpace)
-                        .onPreferenceChange(TileFrames.self) { frames in
-                            hitMap.frames = frames
-                            thumbnails.frames = frames
-                        }
                         .background {
                             GeometryReader { grid in
                                 Color.clear.onChange(of: grid.frame(in: .global).origin, initial: true) { _, point in
-                                    thumbnails.origin = point
+                                    thumbnails.updateOrigin(point)
                                 }
                             }
                         }
                         #if os(iOS)
                         .background {
                             if selecting && run == nil {
-                                SweepHost(hitMap: hitMap, selection: $selection, reserveEdge: page != nil)
+                                SweepHost(hitMap: thumbnails, selection: $selection, reserveEdge: page != nil)
                             }
                         }
                         #endif
@@ -502,14 +499,14 @@ struct Gallery: View {
         }
     }
 
-    private func timelineGrid(_ groups: [PhotoGroup], columns: [GridItem], layout: ThumbnailZoom) -> some View {
+    private func timelineGrid(_ groups: [PhotoGroup], columns: [GridItem], layout: ThumbnailZoom, thumbnailSide: Int) -> some View {
         // A single lazy layout keeps row placement and scroll anchoring in
         // sync when a pinch merges many dated sections into one grid.
         LazyVGrid(columns: columns, spacing: ThumbnailZoom.gap) {
             ForEach(groups) { group in
                 Section {
                     ForEach(group.photos) { photo in
-                        tile(photo, in: group, layout: layout)
+                        tile(photo, in: group, layout: layout, thumbnailSide: thumbnailSide)
                     }
                 } header: {
                     if layout.grouping(mode) != .flat || selecting {
@@ -626,9 +623,10 @@ struct Gallery: View {
         }.padding(.horizontal, 25).frame(minHeight: 48)
     }
 
-    private func tile(_ photo: Photo, in group: PhotoGroup, layout: ThumbnailZoom) -> some View {
+    private func tile(_ photo: Photo, in group: PhotoGroup, layout: ThumbnailZoom, thumbnailSide: Int) -> some View {
         BadgedTile(photo: photo,
-                   selected: selecting ? selection.contains(photo.id) : nil, dense: layout.columns > 4, compact: layout.compact)
+                   selected: selecting ? selection.contains(photo.id) : nil, dense: layout.columns > 4,
+                   compact: layout.compact, thumbnailSide: thumbnailSide)
             .modifier(TileInteraction(selecting: selecting, tap: {
                 guard tapGuard.acceptsTap, motion.acceptsTap else { return }
                 focused = false
@@ -645,12 +643,12 @@ struct Gallery: View {
                 feedback += 1
                 selecting = true
             }))
-            .background {
-                GeometryReader { geometry in
-                    Color.clear.preference(key: TileFrames.self, value: [photo.id: geometry.frame(in: .named(gridSpace))])
-                }
+            .onGeometryChange(for: CGRect.self) { geometry in
+                geometry.frame(in: .named(gridSpace))
+            } action: { frame in
+                thumbnails.frames[photo.id] = frame
             }
-            .accessibilityLabel(photo.date)
+            .onDisappear { thumbnails.frames.removeValue(forKey: photo.id) }
             .accessibilityAddTraits(selection.contains(photo.id) ? [.isButton, .isSelected] : .isButton)
             .overlay(alignment: .bottomTrailing) {
                 if selecting {

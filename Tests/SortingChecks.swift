@@ -99,6 +99,16 @@ struct SortingChecks {
         let sizes = (0...100).map { ThumbnailZoom(0.2 + Double($0) / 2500) }
         precondition(Set(sizes.map { $0.side(in: 402) }).count == 101)
         precondition(ThumbnailZoom(0.25).columns == 4 && ThumbnailZoom(0.26).columns == 3)
+        precondition(ThumbnailZoom(0.25).pixelSide(width: 402, displayScale: 3) == 320)
+        precondition(ThumbnailZoom(0.25).pixelSide(width: 375, displayScale: 2) == 224)
+        precondition(ThumbnailZoom(0.5).pixelSide(width: 402, displayScale: 3) == 640)
+        precondition(ThumbnailZoom(1.0 / 15).pixelSide(width: 402, displayScale: 3) == 128)
+        for width in [320.0, 375, 402, 440] {
+            let levels = (0...100).map { step in
+                ThumbnailZoom(Double(step) / 200).pixelSide(width: width, displayScale: 3)
+            }
+            precondition(levels == levels.sorted() && Set(levels).count <= 6)
+        }
         precondition(ThumbnailZoom(0.23).fraction == 0.23)
         precondition(ThumbnailZoom(0.23).overshoot == 1)
         precondition(ThumbnailZoom(0.9).overshoot > 1 && ThumbnailZoom(0.9).fraction == 0.5)

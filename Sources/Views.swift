@@ -10,18 +10,134 @@ typealias PhotoImage = NSImage
 #endif
 
 #if os(iOS)
-// Reuse the thumbnail already visible on screen for the first frame of a
-// zoom transition. Full-resolution and HDR requests still come from PhotoKit.
 @MainActor
-enum ThumbnailCache {
-    static let images: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = 32 * 1024 * 1024
-        cache.countLimit = 600
-        return cache
-    }()
-    static func key(_ photo: Photo) -> NSString {
+final class ThumbnailLoader {
+    static let shared = ThumbnailLoader()
+    private let manager = PHImageManager.default()
+    private final class Entry {
+        let image: UIImage
+        let side: Int
+        init(_ image: UIImage, side: Int) { self.image = image; self.side = side }
+    }
+    private let cache = NSCache<NSString, Entry>()
+    private struct Job {
+        let id: UUID
+        let asset: PHAsset
+        let key: NSString
+        let side: Int
+        let receive: (UIImage?) -> Void
+    }
+    private var pending = [Job]()
+    private var upgrades = [Job]()
+    private var active = [UUID: PHImageRequestID]()
+    private var fastUntil = 0.0
+    private var wakeup: Task<Void, Never>?
+
+    private init() {
+        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 900
+    }
+
+    func clear() {
+        pending.removeAll()
+        upgrades.removeAll()
+        for request in active.values { manager.cancelImageRequest(request) }
+        active.removeAll()
+        cache.removeAllObjects()
+    }
+
+    // A single timer per fling. Scrolling never publishes state to the grid.
+    func scrollingQuickly() {
+        fastUntil = CACurrentMediaTime() + 0.12
+        guard wakeup == nil else { return }
+        wakeup = Task {
+            while fastUntil > CACurrentMediaTime() {
+                try? await Task.sleep(for: .seconds(max(0, fastUntil - CACurrentMediaTime())))
+            }
+            wakeup = nil
+            pump()
+        }
+    }
+
+    private func key(_ photo: Photo) -> NSString {
         "\(photo.id)-\(photo.asset.modificationDate?.timeIntervalSince1970 ?? 0)" as NSString
+    }
+
+    func cached(_ photo: Photo) -> UIImage? { cache.object(forKey: key(photo))?.image }
+
+    func load(_ photo: Photo, side: Int, id: UUID, receive: @escaping (UIImage?) -> Void) {
+        let key = key(photo)
+        let job = Job(id: id, asset: photo.asset, key: key, side: side, receive: receive)
+        if let hit = cache.object(forKey: key) {
+            receive(hit.image)
+            guard hit.side < side else { return }
+            upgrades.append(job)
+        } else {
+            pending.append(job)
+        }
+        pump()
+    }
+
+    func cancel(_ id: UUID) {
+        if let request = active.removeValue(forKey: id) {
+            manager.cancelImageRequest(request)
+            pump()
+        } else {
+            pending.removeAll { $0.id == id }
+            upgrades.removeAll { $0.id == id }
+        }
+    }
+
+    // Prefer unfilled cells. Upgrade only cells which survived the fling.
+    // Both delivery modes call back once, so each request releases one slot.
+    private func pump() {
+        let fast = CACurrentMediaTime() < fastUntil
+        while active.count < 6 {
+            let job: Job
+            if !pending.isEmpty { job = pending.removeFirst() }
+            else if !fast && !upgrades.isEmpty { job = upgrades.removeFirst() }
+            else { break }
+            if let hit = cache.object(forKey: job.key), hit.side >= job.side {
+                job.receive(hit.image)
+                continue
+            }
+            start(job, quick: fast, fallback: false)
+        }
+    }
+
+    private func start(_ job: Job, quick: Bool, fallback: Bool) {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = quick ? .fastFormat : .highQualityFormat
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = false
+        let side = quick ? min(128, job.side) : job.side
+        let target = CGSize(width: side, height: side)
+        active[job.id] = manager.requestImage(for: job.asset, targetSize: target, contentMode: .aspectFill,
+                                               options: options) { image, info in
+            let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
+            let complete: (UIImage?) -> Void = { prepared in
+                DispatchQueue.main.async {
+                    guard self.active.removeValue(forKey: job.id) != nil else { return }
+                    if let value = prepared ?? image {
+                        let quality = degraded ? 0 : side
+                        if let cg = value.cgImage, (self.cache.object(forKey: job.key)?.side ?? -1) < quality {
+                            self.cache.setObject(Entry(value, side: quality), forKey: job.key,
+                                                 cost: cg.bytesPerRow * cg.height)
+                        }
+                        job.receive(value)
+                        if quick && !fallback && quality < job.side { self.upgrades.append(job) }
+                    } else if quick && !fallback {
+                        self.upgrades.append(job)
+                    } else if !quick && self.cache.object(forKey: job.key) == nil {
+                        // iCloud-only assets may still have a local preview.
+                        self.start(job, quick: true, fallback: true)
+                    } else { job.receive(nil) }
+                    self.pump()
+                }
+            }
+            if let image { image.prepareForDisplay(completionHandler: complete) }
+            else { complete(nil) }
+        }
     }
 }
 #endif
@@ -29,10 +145,10 @@ enum ThumbnailCache {
 struct Picture: View {
     let photo: Photo
     var large = false
-    var compact = false
+    var thumbnailSide = 420
     @State private var image: PhotoImage?
     @State private var failed = false
-    @State private var token = UUID()
+    @State private var token: UUID?
     @State private var request: PHImageRequestID?
 
     var body: some View {
@@ -54,35 +170,37 @@ struct Picture: View {
             .frame(width: g.size.width, height: g.size.height).clipped().contentShape(Rectangle())
         }
         .onAppear(perform: load)
-        .onChange(of: compact) { _, _ in
-            if let request { PHImageManager.default().cancelImageRequest(request) }
-            load()
-        }
-        .onChange(of: photo.asset.modificationDate) { _, _ in
-            if let request { PHImageManager.default().cancelImageRequest(request) }
-            load()
-        }
-        .onDisappear {
-            token = UUID()
-            if let request { PHImageManager.default().cancelImageRequest(request) }
-            image = nil
-        }
+        .onChange(of: thumbnailSide) { _, _ in load() }
+        .onChange(of: photo.asset.modificationDate) { _, _ in image = nil; load() }
+        .onChange(of: photo.id) { _, _ in image = nil; load() }
+        .onDisappear { cancel(); image = nil }
         .accessibilityLabel(photo.date)
     }
 
+    private func cancel() {
+        #if os(iOS)
+        if !large, let token { ThumbnailLoader.shared.cancel(token) }
+        #endif
+        token = nil
+        if let request { PHImageManager.default().cancelImageRequest(request) }
+        request = nil
+    }
+
     private func load() {
+        cancel()
         failed = false
         let key = UUID()
         token = key
         #if os(iOS)
-        let keyBase = ThumbnailCache.key(photo)
-        let cacheKey = compact ? keyBase.appending("-small") as NSString : keyBase
-        if let thumbnail = ThumbnailCache.images.object(forKey: cacheKey) {
-            image = thumbnail
-            if !large { return }
-        } else if large {
-            image = ThumbnailCache.images.object(forKey: keyBase.appending("-small") as NSString)
+        if !large {
+            ThumbnailLoader.shared.load(photo, side: thumbnailSide, id: key) { value in
+                guard token == key else { return }
+                if let value { image = value }
+                else { failed = image == nil }
+            }
+            return
         }
+        image = ThumbnailLoader.shared.cached(photo)
         #endif
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
@@ -96,18 +214,13 @@ struct Picture: View {
             options.targetHDRHeadroom = max(1, screen?.potentialEDRHeadroom ?? 1)
         }
         #endif
-        let side: CGFloat = large ? 2560 : compact ? 128 : 420
+        let side: CGFloat = large ? 2560 : CGFloat(thumbnailSide)
         request = PHImageManager.default().requestImage(for: photo.asset, targetSize: CGSize(width: side, height: side),
             contentMode: large ? .aspectFit : .aspectFill, options: options) { value, info in
             let final = (info?[PHImageResultIsDegradedKey] as? Bool) != true
             DispatchQueue.main.async {
                 guard key == token else { return }
                 if let value {
-                    #if os(iOS)
-                    if !large && final, let cg = value.cgImage {
-                        ThumbnailCache.images.setObject(value, forKey: cacheKey, cost: cg.bytesPerRow * cg.height)
-                    }
-                    #endif
                     if image == nil || final { image = value }
                 }
                 if final { failed = image == nil }
@@ -134,9 +247,10 @@ struct BadgedTile: View {
     var selected: Bool? = nil
     var dense = false
     var compact = false
+    let thumbnailSide: Int
     var body: some View {
         Color.clear.aspectRatio(1, contentMode: .fit)
-            .overlay { Picture(photo: photo, compact: compact) }
+            .overlay { Picture(photo: photo, thumbnailSide: thumbnailSide) }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 4) {
                     if photo.video {
