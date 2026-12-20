@@ -231,7 +231,6 @@ struct TuningPanel: View {
 
 struct CropTools: View {
     @Binding var edit: MediaAdjustments
-    let live: Bool
     let track: (Bool) -> Void
     let screenRatio: CGFloat
     @State private var tool = 0
@@ -245,7 +244,7 @@ struct CropTools: View {
                     Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right").frame(width: 44, height: 44)
                 }.accessibilityLabel("水平翻转")
                 Spacer()
-                Button("还原") { edit.resetCrop() }
+                Button("还原裁切") { edit.resetCrop(); tool = 0 }
                     .font(.system(size: 15, weight: .medium)).foregroundStyle(.orange)
                     .frame(minWidth: 60, minHeight: 44).accessibilityLabel("还原裁切")
                 Spacer()
@@ -254,7 +253,7 @@ struct CropTools: View {
                     next.turns = (next.turns + 1) % 4
                     swap(&next.horizontal, &next.vertical)
                     next.vertical = 1 - next.vertical
-                    if next.ratio > 0 && !live {
+                    if next.ratio > 0 {
                         next.ratio = 1 / next.ratio
                         if next.cropPreset == "全屏" { next.cropPreset = "横向全屏" }
                         else if next.cropPreset == "横向全屏" { next.cropPreset = "全屏" }
@@ -274,7 +273,7 @@ struct CropTools: View {
                 case 3: EditRuler(name: "垂直", value: $edit.keystoneY, range: -0.27...0.27, factor: 370, track: track)
                 default: EditRuler(name: "缩放", value: $edit.zoom, range: 1...4, neutral: 1, unit: "%", track: track)
                 }
-            }.frame(height: 58)
+            }.frame(height: 84)
             ScrollView(.horizontal) {
                 HStack(spacing: 12) {
                     ForEach(labels.indices, id: \.self) { i in
@@ -285,36 +284,39 @@ struct CropTools: View {
         }
     }
 
-    @ViewBuilder private var ratios: some View {
-        if live {
-            Text("实况保留原画幅，可捏合缩放或拖动取景").font(.footnote)
-        } else {
-            ScrollView(.horizontal) {
-                HStack {
-                    ForEach(["自由", "原始", "全屏", "横向全屏", "1:1", "3:4", "4:3", "4:5", "5:4", "16:9", "9:16"], id: \.self) { label in
-                        Button {
-                            var next = edit
-                            if label != "自由" {
-                                let parts = label.split(separator: ":").compactMap { Double($0) }
-                                if label == "全屏" { next.ratio = screenRatio }
-                                else if label == "横向全屏" { next.ratio = 1 / screenRatio }
-                                else { next.ratio = parts.count == 2 ? parts[0] / parts[1] : 0 }
-                                next.horizontal = 0.5
-                                next.vertical = 0.5
-                                next.zoom = 1
-                            }
-                            next.cropPreset = label
-                            edit = next
-                        } label: {
-                            Text(label).font(.system(size: 13, weight: edit.cropPreset == label ? .medium : .regular))
-                                .foregroundStyle(edit.cropPreset == label ? .black : .gray)
-                                .padding(.horizontal, 12).frame(height: 29)
-                                .background(edit.cropPreset == label ? Color.black.opacity(0.055) : .clear, in: Capsule())
-                                .frame(height: 44).contentShape(Rectangle())
-                        }
+    private var ratios: some View {
+        VStack(spacing: 0) {
+            ratioRow(["自由", "原始", "全屏", "横向全屏", "1:1"])
+            ratioRow(["4:3", "3:4", "16:9", "9:16", "5:4", "4:5"])
+        }.padding(.horizontal, 8)
+    }
+
+    private func ratioRow(_ labels: [String]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(labels, id: \.self) { label in
+                let selected = edit.cropPreset == label
+                Button {
+                    var next = edit
+                    if label != "自由" {
+                        let parts = label.split(separator: ":").compactMap { Double($0) }
+                        if label == "全屏" { next.ratio = screenRatio }
+                        else if label == "横向全屏" { next.ratio = 1 / screenRatio }
+                        else { next.ratio = parts.count == 2 ? parts[0] / parts[1] : 0 }
+                        next.horizontal = 0.5
+                        next.vertical = 0.5
+                        next.zoom = 1
                     }
-                }.padding(.horizontal, 10)
-            }.scrollIndicators(.hidden).fixedSize(horizontal: false, vertical: true)
+                    next.cropPreset = label
+                    edit = next
+                } label: {
+                    Text(label).font(.system(size: 14, weight: selected ? .semibold : .regular))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .foregroundStyle(selected ? Color.black : Color(white: 0.33))
+                        .frame(maxWidth: .infinity).frame(height: 32)
+                        .background(selected ? Color.white : Color.clear, in: Capsule())
+                        .frame(height: 42).contentShape(Rectangle())
+                }.accessibilityAddTraits(selected ? .isSelected : [])
+            }
         }
     }
 }

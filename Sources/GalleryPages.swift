@@ -210,9 +210,18 @@ struct ThumbnailRects: PreferenceKey {
 @Observable final class ThumbnailLocations {
     @ObservationIgnored var frames = [String: CGRect]()
     @ObservationIgnored var viewport = CGRect.zero
+    @ObservationIgnored var origin = CGPoint.zero
+
+    // Timeline frames are grid-local. Only one offset changes on scroll.
+    // Album and map overlays already use global frames and a zero origin.
+    func contains(_ point: CGPoint) -> Bool {
+        let local = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+        return frames.values.contains { $0.contains(local) }
+    }
     var focus: String?
 
     func nearest(to anchor: UnitPoint) -> String? {
+        let viewport = self.viewport.offsetBy(dx: -origin.x, dy: -origin.y)
         let point = CGPoint(x: viewport.minX + viewport.width * anchor.x,
                             y: viewport.minY + viewport.height * anchor.y)
         func distance(_ frame: CGRect) -> CGFloat { hypot(frame.midX - point.x, frame.midY - point.y) }
@@ -221,7 +230,7 @@ struct ThumbnailRects: PreferenceKey {
     }
 
     func visible(_ id: String) -> CGRect? {
-        guard let frame = frames[id], !frame.isEmpty else { return nil }
+        guard let frame = frames[id]?.offsetBy(dx: origin.x, dy: origin.y), !frame.isEmpty else { return nil }
         guard viewport.isEmpty || viewport.intersects(frame) else { return nil }
         return frame
     }
@@ -252,7 +261,7 @@ private struct SpaceBack: ViewModifier {
                 // Leave the leading edge to the navigation controller and media to their gestures.
                 guard enabled, value.startLocation.x > 24,
                       GallerySwipe.direction(value.translation, predicted: value.predictedEndTranslation) == -1,
-                      excluding?.frames.values.contains(where: { $0.contains(value.startLocation) }) != true else { return }
+                      excluding?.contains(value.startLocation) != true else { return }
                 dismiss()
             }, including: enabled ? .all : .subviews)
     }

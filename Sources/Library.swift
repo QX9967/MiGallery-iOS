@@ -11,6 +11,8 @@ struct Photo: Identifiable {
     var addedDate: Date?
     var live: Bool { asset.mediaSubtypes.contains(.photoLive) }
     var video: Bool { asset.mediaType == .video }
+    var canRestore: Bool { asset.hasAdjustments && asset.canPerform(.content) }
+    var restoreTitle: String { video ? "恢复原视频" : "恢复原图" }
     var duration: String {
         let seconds = Int(asset.duration.rounded())
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
@@ -155,6 +157,48 @@ final class Library: ObservableObject {
         } catch { message = "收藏操作未完成。\n" + error.localizedDescription }
         saving = false
         await refresh()
+    }
+
+    func restoreOriginal(_ photo: Photo) async throws {
+        guard allowed, !saving, !loading, photo.canRestore else {
+            throw EditError("暂时无法恢复，请刷新图库后重试。")
+        }
+        saving = true
+        do {
+            try await Self.restoreContent(photo)
+        } catch {
+            saving = false
+            throw error
+        }
+        saving = false
+        await refresh()
+    }
+
+    private nonisolated static func restoreContent(_ photo: Photo) async throws {
+        // PhotoKit requires original resources on device before reverting.
+        // Stream them through the resource manager without buffering a movie.
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        let originals: Set<PHAssetResourceType> = [.photo, .alternatePhoto, .video, .pairedVideo, .audio]
+        for resource in PHAssetResource.assetResources(for: photo.asset) where originals.contains(resource.type) {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                PHAssetResourceManager.default().requestData(for: resource, options: options,
+                    dataReceivedHandler: { _ in }, completionHandler: { error in
+                        if let error { completion.resume(throwing: error) }
+                        else { completion.resume() }
+                    })
+            }
+        }
+        try Task.checkCancellation()
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: [photo.id], options: nil)
+        guard let fresh = assets.firstObject, fresh.hasAdjustments, fresh.canPerform(.content),
+              fresh.modificationDate == photo.asset.modificationDate else {
+            throw EditError("照片或视频已变化，请刷新图库后重新确认。")
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest(for: fresh).revertAssetContentToOriginal()
+        }
     }
 
     // Only submit the IDs captured when the user tapped. PhotoKit owns confirmation.

@@ -124,6 +124,22 @@ struct SortingChecks {
         print("PASS — timeline, date search, memories, pinch, selection")
         print("PASS — frozen batches, 10,000 items")
         let sourceBox = CGRect(x: 0, y: 0, width: 800, height: 600)
+        for box in [sourceBox, CGRect(x: 12, y: 16, width: 600, height: 800)] {
+            var moving = MediaAdjustments()
+            moving.moveCrop(in: box, by: CGSize(width: 30, height: 60))
+            precondition(moving.cropRect(box) == box)
+            moving.zoom = 2
+            moving.ratio = 1
+            let centered = moving.cropRect(box)
+            // Screen y increases downwards, while Core Image y increases upwards.
+            moving.moveCrop(in: box, by: CGSize(width: 50, height: 75))
+            precondition(moving.cropRect(box) == centered.offsetBy(dx: 50, dy: -75))
+            moving.moveCrop(in: box, by: CGSize(width: -2000, height: 2000))
+            precondition(moving.cropRect(box).origin == box.origin)
+            moving.moveCrop(in: box, by: CGSize(width: 2000, height: -2000))
+            precondition(moving.cropRect(box).maxX == box.maxX && moving.cropRect(box).maxY == box.maxY)
+            precondition(moving.cropRect(box).size == centered.size)
+        }
         for left in [false, true] {
             for top in [false, true] {
                 var crop = MediaAdjustments()

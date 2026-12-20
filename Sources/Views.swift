@@ -80,6 +80,8 @@ struct Picture: View {
         if let thumbnail = ThumbnailCache.images.object(forKey: cacheKey) {
             image = thumbnail
             if !large { return }
+        } else if large {
+            image = ThumbnailCache.images.object(forKey: keyBase.appending("-small") as NSString)
         }
         #endif
         let options = PHImageRequestOptions()

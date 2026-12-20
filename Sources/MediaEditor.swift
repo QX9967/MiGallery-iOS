@@ -41,6 +41,7 @@ struct MediaEditor: View {
     @State private var customizingLook = false
     @State private var trimming = false
     @State private var discard = false
+    @State private var restoreTarget: Photo?
     @State private var musicPicker = false
     @State private var clipPicker = false
     @State private var clip: PhotosPickerItem?
@@ -81,9 +82,6 @@ struct MediaEditor: View {
     private var previewEdit: MediaAdjustments {
         var value = edit
         if !value.look.isNeutral { value.styleResponse = styleResponse }
-        if photo.live, !videoCopy, let still = source?.still {
-            value.ratio = still.extent.width / still.extent.height
-        }
         return value
     }
     private var animation: Animation? { reduced ? nil : .snappy(duration: 0.22) }
@@ -94,7 +92,7 @@ struct MediaEditor: View {
             .background(Color(white: 0.95).ignoresSafeArea())
             .preferredColorScheme(.light)
             .disabled(busy != nil)
-            .interactiveDismissDisabled(changed || busy != nil)
+            .interactiveDismissDisabled(changed || busy != nil || library.saving)
             .edgeBack(enabled: busy == nil && !crop && panel != .mark && panel != .live && panel != .looks && !photo.video) { cancel() }
             .overlay {
                 if let busy {
@@ -152,6 +150,7 @@ struct MediaEditor: View {
             .onChange(of: clip) { _, item in
                 if let item { rebuild(music: movie?.music, item: item) }
             }
+            .modifier(RestoreOriginal(target: $restoreTarget, onSuccess: { dismiss() }))
     }
 
     private var layout: some View {
@@ -190,6 +189,12 @@ struct MediaEditor: View {
                     .padding(.horizontal, videoCopy ? 8 : 0).chrome()
             }.disabled(!canSave)
             Menu {
+                if photo.canRestore {
+                    Button(photo.restoreTitle, systemImage: "arrow.uturn.backward") {
+                        stop()
+                        restoreTarget = photo
+                    }
+                }
                 Button("重置全部更改", systemImage: "arrow.counterclockwise") {
                     stop()
                     history.set(EditSession())
@@ -270,7 +275,6 @@ struct MediaEditor: View {
                     }
             } else if crop, let preview {
                 CropStage(image: preview, edit: binding,
-                          liveAspect: photo.live && !videoCopy ? previewEdit.ratio : nil,
                           interacting: $cropInteracting, track: track)
             } else if let image = comparing ? original : preview {
                 Image(decorative: image, scale: 1).resizable().scaledToFit()
@@ -299,7 +303,7 @@ struct MediaEditor: View {
             Group {
                 switch panel {
                 case .movie, .live: timeline
-                case .crop, .format: CropTools(edit: binding, live: photo.live && !videoCopy, track: track, screenRatio: screenRatio)
+                case .crop, .format: CropTools(edit: binding, track: track, screenRatio: screenRatio)
                 case .adjust: TuningPanel(edit: binding, track: track, enhance: enhance)
                 case .looks:
                     PhotoStylePanel(image: frame, response: styleResponse, look: binding.look, expanded: $customizingLook,
@@ -717,11 +721,20 @@ struct MediaEditor: View {
                 pendingRender = nil
                 let input = request.frame
                 let needsOriginal = input != originalFrame
+                let unchanged = request.edit == MediaAdjustments()
+                if unchanged, !needsOriginal, let original {
+                    preview = original
+                    continue
+                }
                 let pair = await Task.detached(priority: .userInitiated) {
-                    let scale = request.interactive ? min(1, 780 / max(input.extent.width, input.extent.height)) : 1
+                    let context = EditSource.context
+                    if unchanged {
+                        let cg = context.createCGImage(input, from: input.extent)
+                        return (cg, cg)
+                    }
+                    let scale = request.interactive ? min(1, 720 / max(input.extent.width, input.extent.height)) : 1
                     let previewInput = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                     let adjusted = request.edit.render(previewInput)
-                    let context = EditSource.context
                     return (context.createCGImage(adjusted, from: adjusted.extent),
                             needsOriginal ? context.createCGImage(input, from: input.extent) : nil)
                 }.value
@@ -763,7 +776,6 @@ private extension View {
 private struct CropStage: View {
     let image: CGImage
     @Binding var edit: MediaAdjustments
-    let liveAspect: Double?
     @Binding var interacting: Bool
     let track: (Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -773,42 +785,12 @@ private struct CropStage: View {
     @GestureState private var magnifying = false
     @State private var pinching = false
     @State private var corner: CGPoint?
-    @State private var placements = [Placement]()
-
-    private struct Placement {
-        let crop: CGRect
-        let bounds: CGRect
-        let focus: CGRect
-    }
-
-    private func remember(_ value: MediaAdjustments) {
-        let placement = Placement(crop: selection(value), bounds: bounds, focus: focus(for: value))
-        placements.append(placement)
-        if placements.count > 60 { placements.removeFirst() }
-    }
-
-    private func focus(for value: MediaAdjustments) -> CGRect {
-        let original = initial ?? edit
-        let before = selection(original)
-        let reference = placements.last { $0.crop == before && $0.bounds == bounds }?.focus ?? before
-        // A handle moves over the stationary source. Pan and pinch do the
-        // opposite, preserving the frame's on-screen size and position.
-        guard corner == nil else { return reference }
-        let after = selection(value)
-        let scale = after.width / before.width
-        return CGRect(x: after.minX + (reference.minX - before.minX) * scale,
-                      y: after.minY + (reference.minY - before.minY) * scale,
-                      width: reference.width * scale, height: reference.height * scale)
-    }
-
     private var bounds: CGRect {
         CGRect(x: 0, y: 0, width: image.width, height: image.height)
     }
 
     private func selection(_ value: MediaAdjustments) -> CGRect {
-        var settings = value
-        if let liveAspect { settings.ratio = liveAspect }
-        let rect = settings.cropRect(bounds)
+        let rect = value.cropRect(bounds)
         return CGRect(x: rect.minX, y: bounds.height - rect.maxY, width: rect.width, height: rect.height)
     }
 
@@ -816,23 +798,19 @@ private struct CropStage: View {
         GeometryReader { g in
             let area = CGRect(origin: .zero, size: g.size).insetBy(dx: 23, dy: 22)
             let crop = selection(draft ?? edit)
-            let focus = focus(for: draft ?? edit)
-            let scale = max(0.001, min(area.width / focus.width, area.height / focus.height))
-            let x = area.midX - focus.midX * scale
-            let y = area.midY - focus.midY * scale
+            let scale = max(0.001, min(area.width / bounds.width, area.height / bounds.height))
+            let x = area.midX - bounds.midX * scale
+            let y = area.midY - bounds.midY * scale
             let frame = CGRect(x: x + crop.minX * scale, y: y + crop.minY * scale,
                                width: crop.width * scale, height: crop.height * scale)
             ZStack(alignment: .topLeading) {
                 Image(decorative: image, scale: 1).resizable()
                     .frame(width: bounds.width * scale, height: bounds.height * scale)
                     .offset(x: x, y: y)
-                Color(white: 0.95).opacity(interacting ? 0.46 : 0.76)
-                    .mask {
-                        Rectangle().overlay(alignment: .topLeading) {
-                            Rectangle().frame(width: frame.width, height: frame.height)
-                                .offset(x: frame.minX, y: frame.minY).blendMode(.destinationOut)
-                        }.compositingGroup()
-                    }
+                Path { path in
+                    path.addRect(CGRect(origin: .zero, size: g.size))
+                    path.addRect(frame)
+                }.fill(Color(white: 0.95).opacity(interacting ? 0.46 : 0.76), style: FillStyle(eoFill: true))
                 CropBorder(active: interacting)
                     .frame(width: frame.width, height: frame.height)
                     .offset(x: frame.minX, y: frame.minY)
@@ -848,10 +826,12 @@ private struct CropStage: View {
                         guard frame.insetBy(dx: -22, dy: -22).contains(point) else { return }
                         let nearX = min(abs(point.x - frame.minX), abs(point.x - frame.maxX))
                         let nearY = min(abs(point.y - frame.minY), abs(point.y - frame.maxY))
-                        let free = liveAspect == nil && edit.cropPreset == "自由"
-                        if (nearX <= 28 && nearY <= 28) || (free && min(nearX, nearY) <= 16) {
-                            corner = CGPoint(x: nearX > 28 ? 0.5 : point.x < frame.midX ? 0 : 1,
-                                             y: nearY > 28 ? 0.5 : point.y < frame.midY ? 0 : 1)
+                        // Leave a draggable center even on very narrow selections.
+                        let edgeX = nearX <= min(28, frame.width * 0.25) || !(frame.minX...frame.maxX).contains(point.x)
+                        let edgeY = nearY <= min(28, frame.height * 0.25) || !(frame.minY...frame.maxY).contains(point.y)
+                        if (edgeX && edgeY) || (edit.cropPreset == "自由" && min(nearX, nearY) <= 16 && (edgeX || edgeY)) {
+                            corner = CGPoint(x: !edgeX ? 0.5 : point.x < frame.midX ? 0 : 1,
+                                             y: !edgeY ? 0.5 : point.y < frame.midY ? 0 : 1)
                         }
                         begin()
                     }
@@ -863,15 +843,11 @@ private struct CropStage: View {
                     if let corner {
                         let u = corner.x == 0.5 ? 0 : dx / old.width * (corner.x == 0 ? 1 : -1)
                         let v = corner.y == 0.5 ? 0 : dy / old.height * (corner.y == 0 ? 1 : -1)
-                        let locked = liveAspect ?? (start.cropPreset == "自由" ? nil : start.ratio)
+                        let locked = start.cropPreset == "自由" ? nil : start.ratio
                         next.resizeCorner(in: bounds, left: corner.x == 0, top: corner.y == 0,
                                           dx: u, dy: v, initial: start, lockedRatio: locked)
-                        if liveAspect != nil { next.ratio = start.ratio }
                     } else {
-                        let maxX = bounds.width - old.width
-                        let maxY = bounds.height - old.height
-                        if maxX > 0.01 { next.horizontal = min(1, max(0, start.horizontal - dx / maxX)) }
-                        if maxY > 0.01 { next.vertical = min(1, max(0, start.vertical - dy / maxY)) }
+                        next.moveCrop(in: bounds, by: CGSize(width: dx, height: dy))
                     }
                     draft = next
                 }.onEnded { _ in if !pinching { finish() } })
@@ -880,17 +856,15 @@ private struct CropStage: View {
                     if !pinching {
                         pinching = true
                         begin()
-                        if let draft {
-                            remember(draft)
-                            initial = draft
-                        }
+                        if let draft { initial = draft }
                         corner = nil
                     }
                     guard var next = initial else { return }
                     let point = gesture.startLocation
-                    let anchor = CGPoint(x: (point.x - frame.minX) / frame.width,
-                                         y: (point.y - frame.minY) / frame.height)
-                    next.magnifyCrop(in: bounds, by: gesture.magnification, anchor: anchor, liveAspect: liveAspect)
+                    let start = selection(next)
+                    let anchor = CGPoint(x: ((point.x - x) / scale - start.minX) / start.width,
+                                         y: ((point.y - y) / scale - start.minY) / start.height)
+                    next.magnifyCrop(in: bounds, by: gesture.magnification, anchor: anchor)
                     draft = next
                 }.onEnded { _ in finish() })
             .onChange(of: dragging || magnifying) { _, active in
@@ -909,10 +883,7 @@ private struct CropStage: View {
         guard initial != nil else { return }
         // Commit only once. Gesture updates redraw the mask locally without
         // rebuilding the editor, updating its history or rendering the image.
-        if let draft {
-            remember(draft)
-            edit = draft
-        }
+        if let draft { edit = draft }
         draft = nil
         pinching = false
         track(false)

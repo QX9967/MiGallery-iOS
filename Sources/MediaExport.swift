@@ -3,6 +3,7 @@
 import CoreImage
 import ImageIO
 import CoreText
+import UniformTypeIdentifiers
 
 struct EditError: LocalizedError {
     let errorDescription: String?
@@ -254,6 +255,20 @@ extension MediaAdjustments {
         return finish(cropped)
     }
 
+    // Encode the upright, flattened pixels so source orientation and
+    // auxiliary data cannot conflict with the new crop in PhotoKit.
+    func writeJPEG(_ input: CIImage, to destination: URL, context: CIContext) throws {
+        let color = CGColorSpace(name: CGColorSpace.sRGB)!
+        let rendered = render(input)
+        guard let pixels = context.createCGImage(rendered, from: rendered.extent,
+                                                      format: .RGBA8, colorSpace: color),
+              let writer = CGImageDestinationCreateWithURL(destination as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+        else { throw EditError("无法生成裁切后的照片。") }
+        CGImageDestinationAddImage(writer, pixels, [kCGImageDestinationLossyCompressionQuality: 0.96,
+                                                   kCGImagePropertyOrientation: 1] as CFDictionary)
+        guard CGImageDestinationFinalize(writer) else { throw EditError("无法写入照片。") }
+    }
+
     private var withoutCaptions: Self {
         var value = self
         if !marks.contains(where: { $0.tool == .mosaic }) { value.marks = [] }
@@ -503,9 +518,10 @@ final class EditSource {
         } else if let project {
             try await edit.exportMovie(project.asset, duration: project.duration, to: output.renderedContentURL)
         } else if let still {
-            let color = CGColorSpace(name: CGColorSpace.sRGB)!
-            try Self.context.writeJPEGRepresentation(of: edit.render(still), to: output.renderedContentURL,
-                                                     colorSpace: color, options: [:])
+            // The default PhotoKit output may be HEIC even when the renderer
+            // encodes JPEG. Ask for the URL matching the actual bitstream.
+            let destination = try output.renderedContentURL(for: .jpeg)
+            try edit.writeJPEG(still, to: destination, context: Self.context)
         } else { throw EditError("找不到可编辑的原件。") }
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: [photo.id], options: nil)
         guard let fresh = assets.firstObject, fresh.canPerform(.content),
@@ -533,8 +549,10 @@ final class EditSource {
                 fit.ratio = upright.extent.width / upright.extent.height
                 source = fit.render(cover, outputSize: upright.extent.size)
             }
-            // PhotoKit retains its original still timestamp and paired frame dimensions.
-            return edit.render(source, outputSize: upright.extent.size).oriented(inverse)
+            // Apply the same normalized selection to the still and the paired
+            // video. Stretching the crop back to the source aspect distorts it.
+            let size = edit.videoSize(source.extent.size)
+            return edit.render(source, outputSize: size).oriented(inverse)
         }
         try await context.saveLivePhoto(to: output, options: nil)
     }

@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage
+import ImageIO
 
 // Runs on macOS with synthetic frames and temporary files only.
 @main
@@ -161,7 +162,7 @@ struct MediaChecks {
         styled.exposure = 0.2
         let preview = pixel(styled.render(patch, outputSize: CGSize(width: 90, height: 90)), 40)
         let jpeg = folder.appendingPathComponent("style.jpg")
-        try context.writeJPEGRepresentation(of: styled.render(patch), to: jpeg, colorSpace: rgb)
+        try styled.writeJPEG(patch, to: jpeg, context: context)
         let saved = CIImage(contentsOf: jpeg)!
         precondition(saved.extent.size == CGSize(width: 180, height: 180))
         let exported = pixel(saved, 80)
@@ -233,9 +234,23 @@ struct MediaChecks {
         edit.contrast = 0.8
         edit.saturation = 0
         let still = folder.appendingPathComponent("edited.jpg")
-        try context.writeJPEGRepresentation(of: edit.render(sample), to: still, colorSpace: rgb)
+        try edit.writeJPEG(sample, to: still, context: context)
+        let encoded = CGImageSourceCreateWithURL(still as CFURL, nil)!
+        let properties = CGImageSourceCopyPropertiesAtIndex(encoded, 0, nil) as! [String: Any]
+        precondition(CGImageSourceGetType(encoded) as String? == "public.jpeg")
+        // ImageIO can omit the default upright orientation.
+        precondition((properties[kCGImagePropertyOrientation as String] as? Int ?? 1) == 1)
+        precondition(properties[kCGImagePropertyPixelWidth as String] as? Int == 180)
+        precondition(properties[kCGImagePropertyPixelHeight as String] as? Int == 180)
         let result = pixel(CIImage(contentsOf: still)!, 55)
         precondition(abs(Int(result[0]) - Int(result[2])) < 5 && result[1] > 50)
+        var portraitEdit = MediaAdjustments()
+        portraitEdit.turns = 1
+        let portrait = folder.appendingPathComponent("rotated.jpg")
+        try portraitEdit.writeJPEG(sample, to: portrait, context: context)
+        let upright = CIImage(contentsOf: portrait, options: [.applyOrientationProperty: true])!
+        precondition(upright.extent.size == CGSize(width: 180, height: 320))
+        precondition(pixel(upright, 50)[0] > 220 && pixel(upright, 50)[2] < 30)
         print("PASS — crop position, brightness, contrast, saturation and JPEG")
         try await makeMovie(input)
         edit.brightness = 0

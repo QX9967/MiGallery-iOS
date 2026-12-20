@@ -5,6 +5,50 @@ import PhotosUI
 import AVKit
 #endif
 
+struct RestoreOriginal: ViewModifier {
+    @Binding var target: Photo?
+    var onSuccess: () -> Void = {}
+    @EnvironmentObject private var library: Library
+    @State private var restoring = false
+    @State private var failure: String?
+
+    func body(content: Content) -> some View {
+        content.disabled(restoring)
+            .overlay {
+                if restoring {
+                    ZStack {
+                        Color.black.opacity(0.2).ignoresSafeArea()
+                        ProgressView("正在恢复原件").padding(22).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    }
+                }
+            }
+            .alert((target?.restoreTitle ?? "恢复原件") + "？", isPresented: Binding(
+                get: { target != nil }, set: { if !$0 { target = nil } }
+            ), presenting: target) { photo in
+                Button("取消", role: .cancel) {}
+                Button(photo.restoreTitle, role: .destructive) {
+                    restoring = true
+                    Task {
+                        defer { restoring = false }
+                        do {
+                            try await library.restoreOriginal(photo)
+                            onSuccess()
+                        } catch {
+                            if (error as? PHPhotosError)?.code != .userCancelled {
+                                failure = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+            } message: { _ in
+                Text("将移除这项内容在系统图库中已保存的全部编辑，包括裁切和调色。当前未保存的更改也会丢失。")
+            }
+            .alert("无法恢复原件", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text(failure ?? "") }
+    }
+}
+
 struct PhotoBrowser: View {
     @EnvironmentObject private var library: Library
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -28,6 +72,7 @@ struct PhotoBrowser: View {
     #endif
     @State private var details = false
     @State private var editing: Photo?
+    @State private var restoreTarget: Photo?
     @State private var axis: PagingAxis?
     @State private var offset = CGSize.zero
     @GestureState private var dragging = false
@@ -106,6 +151,7 @@ struct PhotoBrowser: View {
         .onChange(of: library.loading) { _, loading in
             if !loading && current == nil && !library.saving { close() }
         }
+        .modifier(RestoreOriginal(target: $restoreTarget))
     }
 
     private func floatingControls(compact: Bool) -> some View {
@@ -385,6 +431,12 @@ struct PhotoBrowser: View {
                 Menu {
                     Button("添加到", systemImage: "plus.circle") { adding = AssetBatch([id]) }
                     Button("详情", systemImage: "info.circle") { details = true }
+                    if canEdit, let current, current.canRestore {
+                        Button(current.restoreTitle, systemImage: "arrow.uturn.backward") {
+                            pauseMedia()
+                            restoreTarget = current
+                        }
+                    }
                 } label: { tool("更多", "ellipsis.circle") }.menuStyle(.button).menuIndicator(.hidden)
             }
         }.buttonStyle(.plain).foregroundStyle(.primary)

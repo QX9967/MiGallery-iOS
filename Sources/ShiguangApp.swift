@@ -59,12 +59,11 @@ struct ShiguangApp: App {
     var body: some Scene {
         WindowGroup {
             GalleryFlow().environmentObject(library).tint(.blue)
-                .task { await library.refresh() }
                 #if os(iOS)
                 .onChange(of: library.status) { _, _ in ThumbnailCache.images.removeAllObjects() }
                 #endif
-                .onChange(of: phase) { _, next in
-                    if next == .active { Task { await library.refresh() } }
+                .onChange(of: phase, initial: true) { _, next in
+                    if next == .active && !library.loading { Task { await library.refresh() } }
                 }
         }
     }
@@ -135,7 +134,6 @@ struct Gallery: View {
     @EnvironmentObject private var viewer: PreviewPresenter
     @State private var thumbnails = ThumbnailLocations()
     @AppStorage("thumbnailFraction") private var savedFraction = 0.0
-    @State private var gridWidth: CGFloat = 0
     @State private var pinchFraction: Double?
     @State private var pinchTarget: String?
     private var baseFraction: Double { savedFraction > 0 ? savedFraction : 1 / Double(mode.columns) }
@@ -389,6 +387,13 @@ struct Gallery: View {
     }
 
     private var timeline: some View {
+        GeometryReader { viewport in
+            timelineContent(width: viewport.size.width)
+                .frame(width: viewport.size.width, height: viewport.size.height)
+        }
+    }
+
+    private func timelineContent(width gridWidth: CGFloat) -> some View {
         let data = projection
         let items = data.items
         let groups = data.groups
@@ -424,6 +429,14 @@ struct Gallery: View {
                         .coordinateSpace(name: gridSpace)
                         .onPreferenceChange(TileFrames.self) { frames in
                             hitMap.frames = frames
+                            thumbnails.frames = frames
+                        }
+                        .background {
+                            GeometryReader { grid in
+                                Color.clear.onChange(of: grid.frame(in: .global).origin, initial: true) { _, point in
+                                    thumbnails.origin = point
+                                }
+                            }
                         }
                         #if os(iOS)
                         .background {
@@ -436,12 +449,10 @@ struct Gallery: View {
                         Text("\(items.count) 项").font(.footnote).foregroundStyle(.secondary).padding().padding(.bottom, 80)
                     }
                 }
-                .onPreferenceChange(ThumbnailRects.self) { thumbnails.frames = $0 }
                 .background {
                     GeometryReader { geometry in
                         Color.clear.onChange(of: geometry.frame(in: .global), initial: true) { _, frame in
                             thumbnails.viewport = frame
-                            gridWidth = geometry.size.width
                         }
                     }
                 }
@@ -635,13 +646,10 @@ struct Gallery: View {
                 selecting = true
             }))
             .background {
-                if selecting {
-                    GeometryReader { geometry in
-                        Color.clear.preference(key: TileFrames.self, value: [photo.id: geometry.frame(in: .named(gridSpace))])
-                    }
+                GeometryReader { geometry in
+                    Color.clear.preference(key: TileFrames.self, value: [photo.id: geometry.frame(in: .named(gridSpace))])
                 }
             }
-            .thumbnailPosition(photo.id)
             .accessibilityLabel(photo.date)
             .accessibilityAddTraits(selection.contains(photo.id) ? [.isButton, .isSelected] : .isButton)
             .overlay(alignment: .bottomTrailing) {

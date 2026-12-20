@@ -356,10 +356,17 @@ struct MediaAdjustments: Codable, Equatable {
         vertical = 0.5
     }
 
+    // Translation is in upright image pixels with y increasing downwards.
+    mutating func moveCrop(in box: CGRect, by delta: CGSize) {
+        let rect = cropRect(box)
+        let travelX = box.width - rect.width
+        let travelY = box.height - rect.height
+        if travelX > 0.001 { horizontal = min(1, max(0, horizontal + delta.width / travelX)) }
+        if travelY > 0.001 { vertical = min(1, max(0, vertical + delta.height / travelY)) }
+    }
+
     // Keep the source pixel under the fingers stationary as the visible rect shrinks.
-    mutating func magnifyCrop(in box: CGRect, by scale: Double, anchor: CGPoint, liveAspect: Double? = nil) {
-        let savedRatio = ratio
-        if let liveAspect { ratio = liveAspect }
+    mutating func magnifyCrop(in box: CGRect, by scale: Double, anchor: CGPoint) {
         let old = cropRect(box)
         zoom = min(4, max(1, zoom * scale))
         let new = cropRect(box)
@@ -370,7 +377,6 @@ struct MediaAdjustments: Codable, Equatable {
         }
         horizontal = position(horizontal, box.width, old.width, new.width, anchor.x)
         vertical = position(vertical, box.height, old.height, new.height, anchor.y)
-        ratio = savedRatio
     }
 
     // Positive deltas pull the moving corner inward. Keep the opposite corner fixed.
