@@ -3,7 +3,7 @@ import MapKit
 import Photos
 
 enum GalleryPage: Hashable {
-    case category(Scope), album(String), allAlbums, search, map, storage, recent, settings
+    case category(Scope), album(String), allAlbums, memories, search, map, storage, recent, settings
 }
 
 struct GalleryFlow: View {
@@ -19,6 +19,7 @@ struct GalleryFlow: View {
                     switch page {
                     case .category, .album, .search: Gallery(page: page, openPage: open, resetID: resetID)
                     case .allAlbums: AllAlbums(open: open)
+                    case .memories: MemoryPage()
                     case .map: GalleryMap()
                     case .storage, .recent, .settings: GalleryTools(page: page, open: open) { resetID += 1 }
                     }
@@ -26,6 +27,28 @@ struct GalleryFlow: View {
         }
         .modifier(PreviewHost())
         .onChange(of: library.status) { _, _ in path.removeAll() }
+    }
+}
+
+// Limit back gestures to the content below the navigation bar. Memory pages
+// reserve that area for day changes and use the same explicit back button.
+extension View {
+    @ViewBuilder func galleryBackButton() -> some View {
+        #if os(iOS)
+        navigationBarBackButtonHidden().toolbar {
+            ToolbarItem(placement: .topBarLeading) { GalleryBackButton() }
+        }
+        #else
+        self
+        #endif
+    }
+}
+
+struct GalleryBackButton: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        Button { dismiss() } label: { Image(systemName: "chevron.left").fontWeight(.semibold) }
+            .accessibilityLabel("返回")
     }
 }
 
@@ -226,10 +249,6 @@ struct ThumbnailRects: PreferenceKey {
 
     // Timeline frames are grid-local. Only one offset changes on scroll.
     // Album and map overlays already use global frames and a zero origin.
-    func contains(_ point: CGPoint) -> Bool {
-        let local = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
-        return frames.values.contains { $0.contains(local) }
-    }
     var focus: String?
 
     func nearest(to anchor: UnitPoint) -> String? {
@@ -257,23 +276,21 @@ extension View {
         }
     }
 
-    func swipeBackOnSpace(enabled: Bool = true, excluding: ThumbnailLocations? = nil) -> some View {
-        modifier(SpaceBack(enabled: enabled, excluding: excluding))
+    func swipeBackOnSpace(enabled: Bool = true) -> some View {
+        modifier(SpaceBack(enabled: enabled))
     }
 }
 
 private struct SpaceBack: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     let enabled: Bool
-    let excluding: ThumbnailLocations?
 
     func body(content: Content) -> some View {
         content.simultaneousGesture(DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .onEnded { value in
                 // Leave the leading edge to the navigation controller and media to their gestures.
                 guard enabled, value.startLocation.x > 24,
-                      GallerySwipe.direction(value.translation, predicted: value.predictedEndTranslation) == -1,
-                      excluding?.contains(value.startLocation) != true else { return }
+                      GallerySwipe.direction(value.translation, predicted: value.predictedEndTranslation) == -1 else { return }
                 dismiss()
             }, including: enabled ? .all : .subviews)
     }

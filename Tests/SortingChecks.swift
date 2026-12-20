@@ -93,6 +93,12 @@ struct SortingChecks {
         precondition(day(2025, 12, 9).isAnniversary(of: now))
         precondition(!now.isAnniversary(of: now))
         precondition(!day(2025, 11, 9).isAnniversary(of: now))
+        precondition(!day(2027, 12, 9).isAnniversary(of: now))
+        precondition(!day(2026, 1, 1).isAnniversary(of: day(2027, 1, 1), before: 2026))
+        precondition(day(2025, 12, 31).isAnniversary(of: day(2025, 12, 31), before: 2026))
+        precondition(day(2020, 2, 29).isAnniversary(of: day(2024, 2, 29)))
+        precondition(!day(2020, 2, 29).isAnniversary(of: day(2025, 2, 28)))
+        precondition(day(2024, 1, 12).monthDay != day(2024, 11, 2).monthDay)
         precondition(now.title(.month) == "2026年12月" && now.title(.year) == "2026年")
         precondition(now.title(.day) == "2026年12月9日" && now.title(.flat).isEmpty)
         precondition(now.matches("12月9日") && now.matches("2026/12/09") && !now.matches("2025"))
@@ -102,12 +108,22 @@ struct SortingChecks {
         precondition(ThumbnailZoom(0.25).pixelSide(width: 402, displayScale: 3) == 320)
         precondition(ThumbnailZoom(0.25).pixelSide(width: 375, displayScale: 2) == 224)
         precondition(ThumbnailZoom(0.5).pixelSide(width: 402, displayScale: 3) == 640)
-        precondition(ThumbnailZoom(1.0 / 15).pixelSide(width: 402, displayScale: 3) == 128)
+        precondition(ThumbnailZoom(1.0 / 15).pixelSide(width: 402, displayScale: 3) == 64)
+        precondition(ThumbnailZoom(0.10).pixelSide(width: 440, displayScale: 3) == 64)
+        precondition(ThumbnailZoom(0.44).snapped.columns == 2)
+        precondition(ThumbnailZoom(0.36).snapped.columns == 3)
         for width in [320.0, 375, 402, 440] {
             let levels = (0...100).map { step in
                 ThumbnailZoom(Double(step) / 200).pixelSide(width: width, displayScale: 3)
             }
-            precondition(levels == levels.sorted() && Set(levels).count <= 6)
+            precondition(levels == levels.sorted() && Set(levels).count <= 7)
+            for step in 1...550 {
+                let layout = ThumbnailZoom(Double(step) / 1000).snapped
+                let gaps = Double(layout.columns - 1) * ThumbnailZoom.gap
+                precondition((2...15).contains(layout.columns))
+                precondition(abs(layout.side(in: width) * Double(layout.columns) + gaps - width) < 0.001)
+                precondition(layout.fraction == layout.snapped.fraction)
+            }
         }
         precondition(ThumbnailZoom(0.23).fraction == 0.23)
         precondition(ThumbnailZoom(0.23).overshoot == 1)

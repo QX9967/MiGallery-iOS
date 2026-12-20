@@ -27,8 +27,29 @@ final class ThumbnailLoader {
         let side: Int
         let receive: (UIImage?) -> Void
     }
-    private var pending = [Job]()
-    private var upgrades = [Job]()
+    // A jump can invalidate hundreds of queued cells at once. Drop the
+    // closures immediately and skip their tickets when draining the FIFO.
+    private struct Queue {
+        private var jobs = [UUID: Job]()
+        private var tickets = ArraySlice<UUID>()
+        var hasTinyPreview: Bool { tickets.first.flatMap { jobs[$0] }?.side == 64 }
+        mutating func append(_ job: Job) {
+            jobs[job.id] = job
+            tickets.append(job.id)
+        }
+        mutating func cancel(_ id: UUID) {
+            jobs[id] = nil
+            if jobs.isEmpty { tickets = [] }
+        }
+        mutating func next() -> Job? {
+            while let id = tickets.popFirst() {
+                if let job = jobs.removeValue(forKey: id) { return job }
+            }
+            return nil
+        }
+    }
+    private var pending = Queue()
+    private var upgrades = Queue()
     private var active = [UUID: PHImageRequestID]()
     private var fastUntil = 0.0
     private var wakeup: Task<Void, Never>?
@@ -39,8 +60,8 @@ final class ThumbnailLoader {
     }
 
     func clear() {
-        pending.removeAll()
-        upgrades.removeAll()
+        pending = Queue()
+        upgrades = Queue()
         for request in active.values { manager.cancelImageRequest(request) }
         active.removeAll()
         cache.removeAllObjects()
@@ -79,36 +100,36 @@ final class ThumbnailLoader {
     }
 
     func cancel(_ id: UUID) {
-        if let request = active.removeValue(forKey: id) {
-            manager.cancelImageRequest(request)
-            pump()
-        } else {
-            pending.removeAll { $0.id == id }
-            upgrades.removeAll { $0.id == id }
-        }
+        pending.cancel(id)
+        upgrades.cancel(id)
+        guard let request = active.removeValue(forKey: id) else { return }
+        manager.cancelImageRequest(request)
+        // Give the other disappearing cells time to cancel before refilling.
+        if active.isEmpty { DispatchQueue.main.async { self.pump() } }
     }
 
     // Prefer unfilled cells. Upgrade only cells which survived the fling.
     // Both delivery modes call back once, so each request releases one slot.
     private func pump() {
         let fast = CACurrentMediaTime() < fastUntil
-        while active.count < 6 {
-            let job: Job
-            if !pending.isEmpty { job = pending.removeFirst() }
-            else if !fast && !upgrades.isEmpty { job = upgrades.removeFirst() }
-            else { break }
+        while active.count < 16 {
+            if active.count >= 6 && !pending.hasTinyPreview { break }
+            guard let job = pending.next() ?? (fast ? nil : upgrades.next()) else { break }
             if let hit = cache.object(forKey: job.key), hit.side >= job.side {
                 job.receive(hit.image)
                 continue
             }
-            start(job, quick: fast, fallback: false)
+            let tiny = job.side <= 64
+            // fastFormat may return nil even for a local photo that Photos
+            // hasn't thumbnailed yet. Ask once for a 64 px rendition here.
+            start(job, quick: fast && !tiny, previewOnly: tiny)
         }
     }
 
-    private func start(_ job: Job, quick: Bool, fallback: Bool) {
+    private func start(_ job: Job, quick: Bool, previewOnly: Bool) {
         let options = PHImageRequestOptions()
         options.deliveryMode = quick ? .fastFormat : .highQualityFormat
-        options.resizeMode = .fast
+        options.resizeMode = job.side <= 64 ? .exact : .fast
         options.isNetworkAccessAllowed = false
         let side = quick ? min(128, job.side) : job.side
         let target = CGSize(width: side, height: side)
@@ -119,18 +140,18 @@ final class ThumbnailLoader {
                 DispatchQueue.main.async {
                     guard self.active.removeValue(forKey: job.id) != nil else { return }
                     if let value = prepared ?? image {
-                        let quality = degraded ? 0 : side
+                        let quality = degraded ? min(side, 64) : side
                         if let cg = value.cgImage, (self.cache.object(forKey: job.key)?.side ?? -1) < quality {
                             self.cache.setObject(Entry(value, side: quality), forKey: job.key,
                                                  cost: cg.bytesPerRow * cg.height)
                         }
                         job.receive(value)
-                        if quick && !fallback && quality < job.side { self.upgrades.append(job) }
-                    } else if quick && !fallback {
+                        if quick && !previewOnly && quality < job.side { self.upgrades.append(job) }
+                    } else if quick && !previewOnly {
                         self.upgrades.append(job)
                     } else if !quick && self.cache.object(forKey: job.key) == nil {
                         // iCloud-only assets may still have a local preview.
-                        self.start(job, quick: true, fallback: true)
+                        self.start(job, quick: true, previewOnly: true)
                     } else { job.receive(nil) }
                     self.pump()
                 }
@@ -318,3 +339,128 @@ struct ZoomPhoto: View {
             .onDisappear { scale = 1 }
     }
 }
+
+#if os(iOS)
+// A dense screen can contain over 400 photos. Give SwiftUI one lazy view
+// per row and put decoded previews straight into the corresponding cells.
+struct DenseStrip: UIViewRepresentable {
+    let photos: ArraySlice<Photo>
+    let side: CGFloat
+    let selection: Set<String>?
+    let open: (Photo) -> Void
+    let select: (Photo) -> Void
+
+    final class Cell: UIControl {
+        private let picture = UIImageView()
+        private let badge = UIImageView()
+        private var photo: Photo?
+        private var ticket: UUID?
+        var action: ((Photo, Bool) -> Void)?
+        private var selecting = false
+        var side: CGFloat = 0
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isAccessibilityElement = true
+            picture.backgroundColor = .tertiarySystemFill
+            picture.contentMode = .scaleAspectFill
+            picture.clipsToBounds = true
+            addSubview(picture)
+            addSubview(badge)
+            addTarget(self, action: #selector(tap(_:event:)), for: .touchUpInside)
+            let hold = UILongPressGestureRecognizer(target: self, action: #selector(longPress(_:)))
+            hold.minimumPressDuration = 0.3
+            addGestureRecognizer(hold)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func configure(_ next: Photo, selected: Bool?) {
+            if photo?.id != next.id || photo?.asset.modificationDate != next.asset.modificationDate {
+                cancel()
+                picture.image = nil
+                photo = next
+                accessibilityLabel = next.date
+                if window != nil { load() }
+            }
+            selecting = selected != nil
+            accessibilityTraits = selected == true ? [.button, .selected] : .button
+            let symbol = selected.map { $0 ? "checkmark.circle.fill" : "circle" }
+                ?? (next.video ? "play.circle" : next.live ? "livephoto" : "")
+            badge.image = symbol.isEmpty ? nil : UIImage(systemName: symbol)
+            badge.tintColor = selected == true ? .systemBlue : .white
+            badge.backgroundColor = selected == true ? .white : .clear
+            badge.layer.cornerRadius = selecting ? 7 : 0
+            badge.clipsToBounds = true
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            picture.frame = CGRect(x: 0, y: 0, width: side, height: side)
+            badge.frame = selecting ? CGRect(x: side - 15, y: side - 15, width: 14, height: 14)
+                : CGRect(x: 2, y: side - 11, width: 9, height: 9)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { cancel() }
+            else if picture.image == nil { load() }
+        }
+
+        private func load() {
+            guard let photo, ticket == nil else { return }
+            let id = UUID()
+            ticket = id
+            ThumbnailLoader.shared.load(photo, side: 64, id: id) { [weak self] image in
+                guard let self, ticket == id else { return }
+                picture.image = image ?? UIImage(systemName: "icloud.slash")
+            }
+        }
+
+        func cancel() {
+            if let ticket { ThumbnailLoader.shared.cancel(ticket) }
+            ticket = nil
+        }
+
+        @objc private func tap(_ sender: UIControl, event: UIEvent) {
+            guard let photo else { return }
+            let point = event.allTouches?.first?.location(in: self) ?? .zero
+            action?(photo, selecting && badge.frame.insetBy(dx: -2, dy: -2).contains(point))
+        }
+
+        @objc private func longPress(_ recognizer: UILongPressGestureRecognizer) {
+            if recognizer.state == .began, let photo { action?(photo, true) }
+        }
+
+        override func accessibilityActivate() -> Bool {
+            guard let photo else { return false }
+            action?(photo, selecting)
+            return true
+        }
+    }
+
+    func makeUIView(context: Context) -> UIView { UIView() }
+
+    func updateUIView(_ row: UIView, context: Context) {
+        while row.subviews.count < photos.count { row.addSubview(Cell()) }
+        while row.subviews.count > photos.count { row.subviews.last?.removeFromSuperview() }
+        let cells = row.subviews
+        for (column, photo) in photos.enumerated() {
+            guard let cell = cells[column] as? Cell else { continue }
+            // The gap is visual only. Touches between two tiny images still hit a cell.
+            let pitch = side + ThumbnailZoom.gap
+            cell.side = side
+            cell.frame = CGRect(x: CGFloat(column) * pitch, y: 0, width: pitch, height: pitch)
+            cell.action = { photo, toggle in
+                if toggle { select(photo) } else { open(photo) }
+            }
+            cell.configure(photo, selected: selection?.contains(photo.id))
+        }
+    }
+
+    static func dismantleUIView(_ row: UIView, coordinator: ()) {
+        for case let cell as Cell in row.subviews { cell.cancel(); cell.action = nil }
+    }
+}
+#endif

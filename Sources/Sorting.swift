@@ -23,7 +23,7 @@ enum TimelineMode: String, CaseIterable {
     }
 }
 
-// Preserve fractional tile sizes. Only line wrapping requires an integer.
+// Keep continuous gesture input, then fill the screen with whole columns.
 struct ThumbnailZoom {
     static let gap = 1.5
     static let range = (1.0 / 15)...0.5
@@ -38,6 +38,12 @@ struct ThumbnailZoom {
 
     var columns: Int { Int(floor(1 / fraction + 1e-8)) }
 
+    var snapped: Self {
+        let wider = 1 / Double(columns)
+        let narrower = 1 / Double(min(15, columns + 1))
+        return Self(wider - fraction < fraction - narrower ? wider : narrower)
+    }
+
     var compact: Bool { columns >= 10 }
     func grouping(_ preferred: TimelineMode) -> TimelineMode { compact ? .flat : preferred }
 
@@ -47,6 +53,7 @@ struct ThumbnailZoom {
 
     // Use stable size buckets to reuse decoded images throughout a pinch.
     func pixelSide(width: Double, displayScale: Double) -> Int {
+        if compact { return 64 }
         let pixels = side(in: width) * displayScale
         return [128, 224, 320, 448, 640].first { Double($0) >= pixels } ?? 768
     }
@@ -70,9 +77,11 @@ struct PhotoDay: Equatable {
         day = parts.day!
     }
 
-    func isAnniversary(of today: Self) -> Bool {
-        year < today.year && month == today.month && day == today.day
+    func isAnniversary(of date: Self, before currentYear: Int? = nil) -> Bool {
+        year < (currentYear ?? date.year) && monthDay == date.monthDay
     }
+
+    var monthDay: Int { month * 100 + day }
 
     func title(_ mode: TimelineMode) -> String {
         switch mode {

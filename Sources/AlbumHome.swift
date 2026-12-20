@@ -7,8 +7,6 @@ struct AlbumHome: View {
     let categories: [CategoryCard]
     let openScope: (Scope) -> Void
     let openAlbum: (String) -> Void
-    let openRun: (Run) -> Void
-    let thumbnails: ThumbnailLocations
     let openPage: (GalleryPage) -> Void
 
     @State private var expanded = false
@@ -24,8 +22,9 @@ struct AlbumHome: View {
             }.padding(.horizontal, 12).frame(height: 48)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if !snapshot.photos.isEmpty {
-                        banner(memories: snapshot.memories)
+                    TimelineView(.everyMinute) { clock in
+                        let day = PhotoDay(clock.date, calendar: Calendar(identifier: .gregorian))
+                        banner(memories: snapshot.memories(on: day))
                     }
                     commonHeading
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 12), count: 2), spacing: 12) {
@@ -89,33 +88,37 @@ struct AlbumHome: View {
                     .accessibilityLabel("最近删除")
                 }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 110)
             }
-            .onPreferenceChange(ThumbnailRects.self) { thumbnails.frames = $0 }
             .buttonStyle(.plain).scrollIndicators(.hidden).refreshable { await library.refresh() }
         }
     }
 
     private func banner(memories: [Photo]) -> some View {
-        let items = memories.isEmpty ? Array(library.snapshot.photos.prefix(12)) : memories
-        return Button { openRun(Run(ids: items.map(\.id), previewIndex: 0, memory: true)) } label: {
+        Button { openPage(.memories) } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("那年今日").font(.system(size: 17, weight: .medium))
-                    Text(memories.isEmpty ? "暂无回忆，为你推荐最近的照片" : "往年今天的 \(memories.count) 个瞬间")
+                    Text(memories.isEmpty ? "往年今天没有照片" : "往年今天的 \(memories.count) 个瞬间")
                         .font(.system(size: 14)).foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                HStack(spacing: 1) {
-                    if let first = items.first { Picture(photo: first).id(first.id).thumbnailPosition(first.id) }
-                    if items.count > 1 {
-                        VStack(spacing: 1) {
-                            ForEach(items.dropFirst().prefix(2)) { photo in Picture(photo: photo).thumbnailPosition(photo.id) }
-                        }.frame(width: 35)
-                    }
-                }.frame(width: 104, height: 70).clipShape(RoundedRectangle(cornerRadius: 12))
+                if memories.isEmpty {
+                    Image(systemName: "calendar").font(.title2).foregroundStyle(.blue)
+                        .frame(width: 54, height: 54).background(.blue.opacity(0.09), in: Circle())
+                } else {
+                    HStack(spacing: 1) {
+                        if let first = memories.first { Picture(photo: first).id(first.id) }
+                        if memories.count > 1 {
+                            VStack(spacing: 1) {
+                                ForEach(memories.dropFirst().prefix(2)) { photo in Picture(photo: photo) }
+                            }.frame(width: 35)
+                        }
+                    }.frame(width: 104, height: 70).clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
             }
             .padding(16).background(card, in: RoundedRectangle(cornerRadius: 18))
             .shadow(color: .black.opacity(0.045), radius: 12, y: 6)
-        }
+        }.accessibilityLabel("那年今日").accessibilityValue("\(memories.count) 项")
     }
 
     private var commonHeading: some View {
@@ -191,6 +194,107 @@ struct AllAlbums: View {
                     }
                 }
             }
-        }.navigationTitle("全部相册").swipeBackOnSpace()
+        }.navigationTitle("全部相册").swipeBackOnSpace().galleryBackButton()
+    }
+}
+
+// Keep date paging separate from photo paging. A day without matches stays empty.
+struct MemoryPage: View {
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var viewer: PreviewPresenter
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var locations = ThumbnailLocations()
+    @State private var offset = 0
+    @State private var forward = true
+    private let calendar = Calendar(identifier: .gregorian)
+
+    var body: some View {
+        TimelineView(.everyMinute) { clock in
+            let today = calendar.startOfDay(for: clock.date)
+            let target = calendar.date(byAdding: .day, value: offset, to: today) ?? today
+            let date = PhotoDay(target, calendar: calendar)
+            let photos = library.snapshot.memories(on: date, before: calendar.component(.year, from: today))
+            VStack(spacing: 0) {
+                HStack(spacing: 18) {
+                    arrow(-1)
+                    VStack(spacing: 3) {
+                        Text("\(date.month)月\(date.day)日").font(.title2.weight(.semibold))
+                        Text(offset == 0 ? "历年今天" : offset == -1 ? "历年昨天" : offset == 1 ? "历年明天" : "历年这一天")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.frame(minWidth: 114)
+                    arrow(1)
+                }.padding(.vertical, 12)
+                ZStack {
+                    content(photos)
+                        .id(date.monthDay)
+                        .transition(reduced ? .identity : .asymmetric(
+                            insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
+                            removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)))
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            }
+            .background(Color.galleryCanvas)
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { value in
+                let direction = GallerySwipe.direction(value.translation, predicted: value.predictedEndTranslation)
+                if direction != 0 && viewer.run == nil { move(direction) }
+            })
+        }
+        .navigationTitle("那年今日")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .galleryBackButton()
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("今天") { move(-offset) }.disabled(offset == 0)
+            }
+        }
+    }
+
+    private func arrow(_ step: Int) -> some View {
+        Button { move(step) } label: {
+            Image(systemName: step < 0 ? "chevron.left" : "chevron.right")
+                .font(.body.weight(.semibold)).frame(width: 36, height: 36)
+                .background(.background, in: Circle()).frame(width: 44, height: 44)
+        }.buttonStyle(.plain).accessibilityLabel(step < 0 ? "前一天" : "后一天")
+    }
+
+    private func move(_ step: Int) {
+        forward = step > 0
+        withAnimation(reduced ? nil : .easeOut(duration: 0.22)) { offset += step }
+    }
+
+    @ViewBuilder private func content(_ photos: [Photo]) -> some View {
+        if photos.isEmpty {
+            EmptyState(icon: "calendar", title: "往年这一天没有照片", detail: "左右滑动，看看其他日期")
+        } else {
+            let years = Dictionary(grouping: photos) { $0.day?.year ?? 0 }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(years.keys.sorted(by: >), id: \.self) { year in
+                        let items = years[year] ?? []
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(String(year) + "年").font(.title3.weight(.semibold))
+                            Spacer()
+                            Text("\(items.count) 项").font(.subheadline).foregroundStyle(.secondary)
+                        }.padding(.top, 12)
+                        LazyVGrid(columns: GridLayout.columns(3, gap: 4), spacing: 4) {
+                            ForEach(items) { photo in
+                                Button {
+                                    guard let index = photos.firstIndex(where: { $0.id == photo.id }) else { return }
+                                    viewer.open(Run(ids: photos.map(\.id), previewIndex: index, memory: true), from: locations)
+                                } label: {
+                                    BadgedTile(photo: photo, thumbnailSide: 420)
+                                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                                        .thumbnailPosition(photo.id)
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }.padding(.horizontal, 16).padding(.bottom, 24)
+            }
+            .onPreferenceChange(ThumbnailRects.self) { locations.frames = $0 }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { locations.viewport = $0 }
+        }
     }
 }

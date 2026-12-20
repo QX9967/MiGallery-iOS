@@ -30,7 +30,15 @@ struct CategoryCard: Identifiable {
 
 struct Snapshot {
     var categories: [CategoryCard] = []
-    var memories: [Photo] = []
+    private var anniversaries = [Int: [Int]]()
+
+    func memories(on date: PhotoDay, before currentYear: Int? = nil) -> [Photo] {
+        // Indices retain the snapshot's descending capture order, including leap days.
+        (anniversaries[date.monthDay] ?? []).compactMap { index in
+            let photo = photos[index]
+            return photo.day?.isAnniversary(of: date, before: currentYear) == true ? photo : nil
+        }
+    }
     let revision = UUID()
     var photos: [Photo] = []
     var byID: [String: Photo] = [:]
@@ -266,8 +274,10 @@ extension Snapshot {
             return CategoryCard(id: category, cover: items.first, count: items.count)
         }
         categories = cards
-        let today = PhotoDay(Date(), calendar: Calendar(identifier: .gregorian))
-        memories = photos.filter { $0.day?.isAnniversary(of: today) == true }
+        anniversaries.removeAll(keepingCapacity: true)
+        for (index, photo) in photos.enumerated() {
+            if let day = photo.day { anniversaries[day.monthDay, default: []].append(index) }
+        }
     }
 
     func photos(in category: Scope) -> [Photo] {
