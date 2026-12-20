@@ -102,7 +102,17 @@ struct SortingChecks {
         precondition(ThumbnailZoom(0.23).fraction == 0.23)
         precondition(ThumbnailZoom(0.23).overshoot == 1)
         precondition(ThumbnailZoom(0.9).overshoot > 1 && ThumbnailZoom(0.9).fraction == 0.5)
-        precondition(ThumbnailZoom(0.05).overshoot < 1 && ThumbnailZoom(0.05).columns == 9)
+        precondition(ThumbnailZoom(0.05).overshoot < 1 && ThumbnailZoom(0.05).columns == 15)
+        for mode in TimelineMode.allCases {
+            precondition(ThumbnailZoom(1.0 / 9).grouping(mode) == mode)
+            precondition(ThumbnailZoom(0.1).grouping(mode) == .flat)
+            precondition(ThumbnailZoom(0.05).grouping(mode) == .flat)
+        }
+        precondition(MovieScrub.position(from: 45, translation: 0, width: 200, duration: 100) == 45)
+        precondition(MovieScrub.position(from: 45, translation: 20, width: 200, duration: 100) == 55)
+        precondition(MovieScrub.position(from: 45, translation: -20, width: 200, duration: 100) == 35)
+        precondition(MovieScrub.position(from: 45, translation: 190, width: 200, duration: 100) == 100)
+        precondition(MovieScrub.position(from: 45, translation: -190, width: 200, duration: 100) == 0)
         for size in sizes {
             precondition((size.side(in: 402) + ThumbnailZoom.gap) * Double(size.columns) <= 403.50001)
         }

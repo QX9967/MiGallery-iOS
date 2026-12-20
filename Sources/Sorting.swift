@@ -26,7 +26,7 @@ enum TimelineMode: String, CaseIterable {
 // Preserve fractional tile sizes. Only line wrapping requires an integer.
 struct ThumbnailZoom {
     static let gap = 1.5
-    static let range = (1.0 / 9)...0.5
+    static let range = (1.0 / 15)...0.5
     let fraction: Double
     let overshoot: Double
 
@@ -38,8 +38,17 @@ struct ThumbnailZoom {
 
     var columns: Int { Int(floor(1 / fraction + 1e-8)) }
 
+    var compact: Bool { columns >= 10 }
+    func grouping(_ preferred: TimelineMode) -> TimelineMode { compact ? .flat : preferred }
+
     func side(in width: Double) -> Double {
         max(1, (width + Self.gap) * fraction - Self.gap)
+    }
+}
+
+enum MovieScrub {
+    static func position(from start: Double, translation: Double, width: Double, duration: Double) -> Double {
+        min(duration, max(0, start + translation / max(1, width) * duration))
     }
 }
 
@@ -235,16 +244,30 @@ struct PhotoLook: Codable, Equatable {
     }
 }
 
-// Retain the adjustments from one reference frame for stable video and Live Photo playback.
+// Auto writes the same values as the manual controls. Retain both endpoints
+// so intensity changes never accumulate rounding errors or stack a second pass.
 struct AutomaticCorrection: Codable, Equatable {
-    enum Step: Codable, Equatable {
-        case adaptiveTone(shift: Double, contrast: Double)
-        case vibrance(Double)
-        case curve([CGPoint])
-        case lighting(highlights: Double, shadows: Double, radius: Double)
-        case exposure(Double)
+    enum Channel: String, Codable {
+        case exposure, brilliance, highlights, shadows, contrast, brightness, blackPoint, vibrance
+
+        var key: WritableKeyPath<MediaAdjustments, Double> {
+            switch self {
+            case .exposure: return \.exposure
+            case .brilliance: return \.brilliance
+            case .highlights: return \.highlights
+            case .shadows: return \.shadows
+            case .contrast: return \.contrast
+            case .brightness: return \.brightness
+            case .blackPoint: return \.blackPoint
+            case .vibrance: return \.vibrance
+            }
+        }
     }
-    let steps: [Step]
+    struct Change: Codable, Equatable {
+        let channel: Channel
+        let start, target: Double
+    }
+    var changes: [Change]
     var intensity = 1.0
 }
 
@@ -260,10 +283,31 @@ struct MediaAdjustments: Codable, Equatable {
     var rotation = 0.0
     var keystoneX = 0.0
     var keystoneY = 0.0
-    var automatic: AutomaticCorrection?
+    private(set) var automatic: AutomaticCorrection?
     var autoIntensity: Double {
         get { automatic?.intensity ?? 0 }
-        set { automatic?.intensity = newValue }
+        set {
+            guard var correction = automatic else { return }
+            let amount = min(1, max(0, newValue))
+            for change in correction.changes {
+                self[keyPath: change.channel.key] = change.start + (change.target - change.start) * amount
+            }
+            correction.intensity = amount
+            automatic = correction
+        }
+    }
+
+    mutating func setAutomatic(_ correction: AutomaticCorrection?) {
+        autoIntensity = 0
+        automatic = correction
+        autoIntensity = correction?.intensity ?? 0
+    }
+
+    mutating func setManual(_ key: WritableKeyPath<Self, Double>, value: Double) {
+        // A manual override (including a reset to zero) owns this slider from now on.
+        automatic?.changes.removeAll { $0.channel.key == key }
+        if automatic?.changes.isEmpty == true { automatic = nil }
+        self[keyPath: key] = value
     }
     var exposure = 0.0
     var brilliance = 0.0

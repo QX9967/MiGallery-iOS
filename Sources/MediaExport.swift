@@ -80,81 +80,55 @@ extension PhotoLook {
 extension AutomaticCorrection {
     private static let analysisContext = CIContext(options: [.cacheIntermediates: false])
 
-    static func analyze(_ image: CIImage) -> AutomaticCorrection? {
+    static func analyze(_ image: CIImage, baseline: MediaAdjustments) -> AutomaticCorrection? {
+        guard let stats = StyleStatistics.analyze(image, context: analysisContext) else { return nil }
+        // Measure the public Core Image suggestions on a reference frame only.
+        // Their tone curve has no one-to-one correspondence with Photos sliders.
         let filters = image.autoAdjustmentFilters(options: [
             .enhance: true, .redEye: false, .crop: false, .level: false, .features: []
         ])
-        // Keep only frame-independent color corrections, never geometry or face edits.
-        var steps = filters.compactMap { filter -> Step? in
-            func number(_ key: String, default fallback: Double = 0) -> Double {
-                guard filter.inputKeys.contains(key) else { return fallback }
-                return (filter.value(forKey: key) as? NSNumber)?.doubleValue ?? fallback
-            }
-            switch filter.name {
-            case "CIVibrance": return .vibrance(number("inputAmount"))
-            case "CIExposureAdjust": return .exposure(number("inputEV"))
-            case "CIHighlightShadowAdjust":
-                return .lighting(highlights: number("inputHighlightAmount", default: 1),
-                                 shadows: number("inputShadowAmount"), radius: number("inputRadius"))
-            case "CIToneCurve":
-                let points = (0...4).compactMap { (filter.value(forKey: "inputPoint\($0)") as? CIVector)?.cgPointValue }
-                return points.count == 5 ? .curve(points) : nil
-            default: return nil
-            }
+        var suggested = image
+        for filter in filters where ["CIVibrance", "CIExposureAdjust", "CIHighlightShadowAdjust",
+                                     "CIToneCurve", "CIColorControls"].contains(filter.name) {
+            filter.setValue(suggested, forKey: kCIInputImageKey)
+            if let output = filter.outputImage { suggested = output.cropped(to: image.extent) }
         }
-        // System suggestions may be empty or nearly neutral. Measure their
-        // result once, then finish with a bounded curve in perceptual RGB.
-        if var stats = StyleStatistics.analyze(image, context: analysisContext) {
-            // Avoid stretching an almost uniform histogram. Reject recommendations
-            // that push an already dark/bright scene further from the midtones.
-            if stats.p98 - stats.p02 > 0.08, !steps.isEmpty,
-               let suggested = StyleStatistics.analyze(AutomaticCorrection(steps: steps).apply(to: image),
-                                                       context: analysisContext),
-               abs(suggested.p50 - stats.p50) < 0.18,
-               abs(suggested.p50 - 0.5) <= abs(stats.p50 - 0.5) + 0.02 {
-                stats = suggested
-            } else {
-                steps.removeAll()
-            }
-            let middle = 0.6 * stats.p50 + 0.4 * (1 + stats.tonalRange - stats.highKey) / 2
-            // Center the S-curve at the measured midtone, otherwise contrast
-            // can cancel the exposure correction in low-key or high-key images.
-            let contrast = max(0.12, min(0.42, 0.60 - 0.52 * (stats.p98 - stats.p02))) * (1 - abs(middle - 0.5))
-            let limit = 0.96 - contrast
-            let shift = max(-limit, min(limit, (0.55 - middle) * 1.45 - contrast * (2 * middle - 1)))
-            steps.append(.adaptiveTone(shift: shift, contrast: contrast))
-            steps.append(.vibrance(0.22))
+        let spread = stats.p98 - stats.p02
+        var guide = stats
+        if spread > 0.08, let result = StyleStatistics.analyze(suggested, context: analysisContext),
+           abs(result.p50 - stats.p50) < 0.18,
+           abs(result.p50 - 0.5) <= abs(stats.p50 - 0.5) + 0.02 {
+            guide = result
         }
-        return steps.isEmpty ? nil : AutomaticCorrection(steps: steps)
-    }
 
-    func apply(to input: CIImage) -> CIImage {
-        guard intensity > 0 else { return input }
-        var image = input
-        for step in steps {
-            switch step {
-            case .adaptiveTone(let shift, let contrast):
-                let curve = CIVector(x: 0, y: 1 + shift - contrast, z: 3 * contrast - shift, w: -2 * contrast)
-                image = image.applyingFilter("CILinearToSRGBToneCurve")
-                    .applyingFilter("CIColorPolynomial", parameters: [
-                        "inputRedCoefficients": curve, "inputGreenCoefficients": curve,
-                        "inputBlueCoefficients": curve])
-                    .applyingFilter("CISRGBToneCurveToLinear")
-            case .vibrance(let amount):
-                image = image.applyingFilter("CIVibrance", parameters: ["inputAmount": amount])
-            case .exposure(let ev):
-                image = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": ev])
-            case .lighting(let highlights, let shadows, let radius):
-                image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
-                    "inputHighlightAmount": highlights, "inputShadowAmount": shadows, "inputRadius": radius])
-            case .curve(let points):
-                let values = Dictionary(uniqueKeysWithValues: points.enumerated().map {
-                    ("inputPoint\($0.offset)", CIVector(cgPoint: $0.element))
-                })
-                image = image.applyingFilter("CIToneCurve", parameters: values)
+        // Limit midpoint correction on backlit scenes. Lift shadows separately
+        // and reserve headroom when the upper tail is already near white.
+        func unit(_ x: Double) -> Double { min(1, max(0, x)) }
+        let middle = 0.6 * stats.p50 + 0.2 * (1 + stats.tonalRange - stats.highKey)
+        let bias = (0.5 - middle) * 0.65 + (guide.p50 - stats.p50) * 0.55
+        let bright = unit((stats.p98 - 0.77) / 0.23)
+        let dark = unit((0.24 - stats.p10) / 0.24)
+        let flat = unit((0.80 - spread) / 0.60)
+        let detail = unit(spread / 0.25)
+        let lift = bias > 0 ? bias * (1 - 0.8 * bright) : bias * (1 - 0.5 * dark)
+        let color = unit(1 - stats.meanChroma / 0.36)
+        var changes: [Change] = []
+        func add(_ channel: Channel, _ delta: Double, _ range: ClosedRange<Double> = -1...1) {
+            let start = baseline[keyPath: channel.key]
+            let target = min(range.upperBound, max(range.lowerBound, start + delta))
+            if abs(target - start) > 0.0001 {
+                changes.append(Change(channel: channel, start: start, target: target))
             }
         }
-        return input.blended(with: image.cropped(to: input.extent), amount: intensity)
+        add(.exposure, 1.55 * lift, -2...2)
+        add(.brightness, 0.17 * lift, -0.5...0.5)
+        add(.brilliance, detail * (0.08 + 0.15 * dark + 0.12 * flat + 0.3 * bias))
+        add(.highlights, min(0, (guide.p98 - stats.p98) - 0.32 * bright))
+        add(.shadows, detail * max(0, 0.18 * dark + 0.5 * (guide.p10 - stats.p10)))
+        add(.contrast, detail * (0.10 * flat - 0.025 * bright * dark), 0.5...1.5)
+        add(.blackPoint, detail * min(0.16, max(0, stats.p02 - 0.025) * 0.65))
+        add(.vibrance, detail * color * (0.09 + min(0.12, max(0, guide.meanChroma - stats.meanChroma))))
+        return changes.isEmpty ? nil : AutomaticCorrection(changes: changes)
     }
 }
 
@@ -202,7 +176,7 @@ extension MediaAdjustments {
 
     private func finish(_ input: CIImage) -> CIImage {
         let size = input.extent.size
-        var image = automatic?.apply(to: input) ?? input
+        var image = input
         if exposure != 0 { image = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": exposure]) }
         if brilliance != 0 {
             // Lift lower midtones and gently compress highlights, with the inverse for negative values.
@@ -523,7 +497,7 @@ final class EditSource {
         }
         let output = PHContentEditingOutput(contentEditingInput: input)
         output.adjustmentData = PHAdjustmentData(formatIdentifier: "app.shiguang.mediaedit",
-                                                  formatVersion: "4", data: try JSONEncoder().encode(edit))
+                                                  formatVersion: "5", data: try JSONEncoder().encode(edit))
         if photo.live {
             try await saveLive(edit, output)
         } else if let project {

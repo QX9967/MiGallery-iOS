@@ -234,11 +234,16 @@ struct PhotoBrowser: View {
 
     @ViewBuilder private func media(_ photo: Photo) -> some View {
         #if os(iOS)
-        if photo.live && playing {
+        if photo.live {
             ZStack {
-                Picture(photo: photo, large: true)
-                LivePlayback(photo: photo, playing: $playing)
-            }.contentShape(Rectangle()).onTapGesture(perform: toggleChrome)
+                ZoomPhoto(photo: photo, returning: closing, tap: toggleChrome, hold: {
+                    guard !playing, !changingPage, !closing, axis == nil, !details else { return }
+                    playing = true
+                })
+                if playing {
+                    LivePlayback(photo: photo, playing: $playing).allowsHitTesting(false)
+                }
+            }
         } else if photo.video {
             ZStack {
                 if let player = movie.player {
@@ -501,7 +506,8 @@ private final class PreviewMovie {
     private(set) var muted = false
     private(set) var loading = false
     private(set) var position = 0.0
-    private(set) var seeking = false
+    private var seekOrigin: Double?
+    var seeking: Bool { seekOrigin != nil }
     private var request: PHImageRequestID?
     private var observer: Any?
     private var token = UUID()
@@ -515,6 +521,10 @@ private final class PreviewMovie {
             play(player, library: library)
             return
         }
+        load(photo, library: library, autoplay: true)
+    }
+
+    private func load(_ photo: Photo, library: Library, autoplay: Bool) {
         loading = true
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
@@ -528,15 +538,16 @@ private final class PreviewMovie {
                 let player = AVPlayer(playerItem: item)
                 self.player = player
                 if self.position > 0 {
-                    player.seek(to: CMTime(seconds: self.position, preferredTimescale: 600))
+                    player.seek(to: CMTime(seconds: self.position, preferredTimescale: 600),
+                                toleranceBefore: .zero, toleranceAfter: .zero)
                 }
                 self.observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
                     MainActor.assumeIsolated {
-                        guard let self, self.token == key, !self.seeking, time.seconds.isFinite else { return }
+                        guard let self, self.token == key, !self.seeking, !self.paused, time.seconds.isFinite else { return }
                         self.position = min(photo.asset.duration, max(0, time.seconds))
                     }
                 }
-                self.play(player, library: library)
+                if autoplay { self.play(player, library: library) }
             }
         }
     }
@@ -570,7 +581,7 @@ private final class PreviewMovie {
         player = nil
         token = UUID()
         position = 0
-        seeking = false
+        seekOrigin = nil
         muted = false
     }
 
@@ -579,24 +590,26 @@ private final class PreviewMovie {
         player?.isMuted = muted
     }
 
-    func scrub(_ seconds: Double) {
-        if !seeking {
-            seeking = true
+    func scrub(translation: Double, width: Double, duration: Double) {
+        guard !loading else { return }
+        if seekOrigin == nil {
+            seekOrigin = position
             resume = !paused
             player?.pause()
         }
-        position = seconds
-        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        position = MovieScrub.position(from: seekOrigin ?? position, translation: translation,
+                                       width: width, duration: duration)
+        player?.seek(to: CMTime(seconds: position, preferredTimescale: 600))
     }
 
     func finishSeeking(_ photo: Photo, library: Library) {
         guard seeking else { return }
-        seeking = false
+        seekOrigin = nil
         if let player {
             player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
                         toleranceBefore: .zero, toleranceAfter: .zero)
             if resume { player.play() }
-        } else { toggle(photo, library: library) }
+        } else { load(photo, library: library, autoplay: resume) }
         resume = false
     }
 }
@@ -604,6 +617,7 @@ private final class PreviewMovie {
 private struct MovieControls: View {
     let photo: Photo
     let movie: PreviewMovie
+    @GestureState private var dragging = false
     @EnvironmentObject private var library: Library
 
     var body: some View {
@@ -635,14 +649,19 @@ private struct MovieControls: View {
                     Capsule().fill(.black.opacity(0.4)).frame(width: width * min(1, movie.position / duration))
                 }
                 .frame(height: 44).contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    movie.scrub(duration * min(1, max(0, value.location.x / width)))
-                }.onEnded { _ in movie.finishSeeking(photo, library: library) })
+                .gesture(DragGesture(minimumDistance: 3)
+                    .updating($dragging) { _, active, _ in active = true }
+                    .onChanged { value in
+                        movie.scrub(translation: value.translation.width, width: width, duration: duration)
+                    }.onEnded { _ in movie.finishSeeking(photo, library: library) })
+                .onChange(of: dragging) { _, active in
+                    if !active { movie.finishSeeking(photo, library: library) }
+                }
         }.frame(height: 44)
             .accessibilityElement().accessibilityLabel("播放进度")
             .accessibilityValue(String(format: "%.1f 秒，共 %.1f 秒", movie.position, duration))
             .accessibilityAdjustableAction { direction in
-                movie.scrub(min(duration, max(0, movie.position + (direction == .increment ? 5 : -5))))
+                movie.scrub(translation: direction == .increment ? 5 : -5, width: duration, duration: duration)
                 movie.finishSeeking(photo, library: library)
             }
     }

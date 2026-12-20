@@ -3,6 +3,7 @@ import Foundation
 
 /// Measurements of an sRGB reference frame. No image data is kept in the edit.
 struct StyleStatistics: Equatable {
+    let meanChroma: Double
     let blackPoint, whitePoint, tonalRange, highKey: Double
     let p02, p10, p25, p50, p75, p98: Double
 
@@ -26,12 +27,16 @@ struct StyleStatistics: Equatable {
     init?(rgba: [UInt8]) {
         guard rgba.count.isMultiple(of: 4) else { return nil }
         var bins = [Double](repeating: 0, count: 256)
+        var chroma = 0.0
         for i in stride(from: 0, to: rgba.count, by: 4) {
+            let r = rgba[i], g = rgba[i+1], b = rgba[i+2]
+            chroma += Double(max(r, g, b) - min(r, g, b))
             let sum = Int(rgba[i]) + Int(rgba[i+1]) + Int(rgba[i+2])
             bins[(341 * sum + 512) >> 10] += Double(rgba[i+3])
         }
         let total = bins.reduce(0, +)
         guard total > 0 else { return nil }
+        meanChroma = chroma / total
         func percentile(_ q: Double) -> Double {
             let target = total * q
             var before = 0.0

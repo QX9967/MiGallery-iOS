@@ -209,14 +209,18 @@ struct TuningPanel: View {
             }
             let neutral = MediaAdjustments()[keyPath: active.key]
             let auto = active.key == \.autoIntensity
+            let slider = Binding<Double>(get: { edit[keyPath: active.key] }, set: { value in
+                if auto { edit.autoIntensity = value }
+                else { edit.setManual(active.key, value: value) }
+            })
             HStack(spacing: 0) {
-                EditRuler(name: active.id, value: $edit[dynamicMember: active.key], range: active.range,
+                EditRuler(name: active.id, value: slider, range: active.range,
                           neutral: neutral, factor: 100 / (active.range.upperBound - neutral), track: track)
                     .id(active.id).disabled(auto && edit.automatic == nil)
                     .opacity(auto && edit.automatic == nil ? 0.35 : 1)
                 Button {
-                    if auto { edit.automatic = nil }
-                    else { edit[keyPath: active.key] = neutral }
+                    if auto { edit.setAutomatic(nil) }
+                    else { edit.setManual(active.key, value: neutral) }
                 } label: {
                     Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
                 }.accessibilityLabel("重置" + active.id).disabled(edit[keyPath: active.key] == neutral)

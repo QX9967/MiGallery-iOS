@@ -72,7 +72,7 @@ struct MediaEditor: View {
     private var changed: Bool {
         var value = history.value
         if value.edit.look.isNeutral { value.edit.look = PhotoLook() }
-        if value.edit.autoIntensity == 0 { value.edit.automatic = nil }
+        if value.edit.autoIntensity == 0 { value.edit.setAutomatic(nil) }
         return value != EditSession()
     }
     private var crop: Bool { panel == .crop || panel == .format }
@@ -536,22 +536,23 @@ struct MediaEditor: View {
 
     private func enhance() {
         if edit.autoIntensity > 0 {
-            change { $0.edit.automatic = nil }
+            change { $0.edit.setAutomatic(nil) }
             return
         }
         guard let frame, busy == nil else { return }
         stop()
+        let baseline = edit
         busy = "正在分析画面"
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                AutomaticCorrection.analyze(frame)
+                AutomaticCorrection.analyze(frame, baseline: baseline)
             }.value
             busy = nil
             guard let result else {
                 problem = "当前画面没有可用的自动调节建议。"
                 return
             }
-            change { $0.edit.automatic = result }
+            change { $0.edit.setAutomatic(result) }
         }
     }
 

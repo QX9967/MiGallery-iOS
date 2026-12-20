@@ -107,6 +107,7 @@ struct Gallery: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     var page: GalleryPage? = nil
     let openPage: (GalleryPage) -> Void
+    let resetID: Int
     @Environment(\.dismiss) private var dismiss
     @State private var byAddition = false
     @State private var filter = TimelineFilter.all
@@ -159,6 +160,10 @@ struct Gallery: View {
         .sensoryFeedback(.impact(weight: .medium), trigger: feedback)
         .modifier(PageHeader(secondary: page != nil, covered: selecting,
                              searching: searching, menus: { timelineMenus }))
+        .onChange(of: resetID) { _, _ in
+            filter = .all
+            byAddition = false
+        }
         .onAppear { if searching && !selecting && run == nil { focused = true } }
         .task(id: filter == .camera ? library.snapshot.revision : nil) {
             guard filter == .camera else { cameraIDs = nil; return }
@@ -300,12 +305,12 @@ struct Gallery: View {
     private var projection: TimelineCache {
         let key = TimelineCache.Key(revision: library.snapshot.revision, page: page,
                                     today: PhotoDay(Date(), calendar: Calendar(identifier: .gregorian)),
-                                    mode: mode, filter: filter, byAddition: byAddition,
+                                    mode: zoom.grouping(mode), filter: filter, byAddition: byAddition,
                                     cameraIDs: filter == .camera ? cameraIDs : nil,
                                     searchTerm: searchTerm, matches: indexedTerm == searchTerm ? scenes.matches : [])
         if timelineCache.key != key {
             timelineCache.items = filtered
-            timelineCache.groups = sections(timelineCache.items, today: key.today)
+            timelineCache.groups = sections(timelineCache.items, today: key.today, mode: key.mode)
             timelineCache.key = key
         }
         return timelineCache
@@ -334,11 +339,12 @@ struct Gallery: View {
         }
     }
 
-    private func sections(_ items: [Photo], today: PhotoDay) -> [PhotoGroup] {
+    private func sections(_ items: [Photo], today: PhotoDay, mode: TimelineMode) -> [PhotoGroup] {
+        if mode == .flat { return items.isEmpty ? [] : [PhotoGroup(id: "flat", title: "", photos: items)] }
         var result = [PhotoGroup]()
         for photo in items {
             let date = byAddition ? photo.addedDay : photo.day
-            let title = mode == .flat ? "" : date?.title(mode) ?? "日期未知"
+            let title = date?.title(mode) ?? "日期未知"
             if result.last?.id != title {
                 var label = title
                 if mode == .day, let date, date.year == today.year {
@@ -414,29 +420,18 @@ struct Gallery: View {
                                    detail: searching ? "试试海、猫、日落、日期或收藏。" : "切换分类或下拉刷新图库。")
                             .padding(.top, 60)
                     }
-                    LazyVStack(spacing: 0) {
-                        ForEach(groups) { group in
-                            if mode != .flat || selecting { groupHeader(group) }
-                            LazyVGrid(columns: columns, spacing: ThumbnailZoom.gap) {
-                                ForEach(group.photos) { photo in
-                                    tile(photo, in: group, dense: layout.columns > 4)
-                                }
+                    timelineGrid(groups, columns: columns, layout: layout)
+                        .coordinateSpace(name: gridSpace)
+                        .onPreferenceChange(TileFrames.self) { frames in
+                            hitMap.frames = frames
+                        }
+                        #if os(iOS)
+                        .background {
+                            if selecting && run == nil {
+                                SweepHost(hitMap: hitMap, selection: $selection, reserveEdge: page != nil)
                             }
-                            .frame(maxWidth: .infinity)
-                            .animation(reduced ? nil : .easeOut(duration: 0.14), value: layout.columns)
                         }
-                    }
-                    .coordinateSpace(name: gridSpace)
-                    .onPreferenceChange(TileFrames.self) { frames in
-                        hitMap.frames = frames
-                    }
-                    #if os(iOS)
-                    .background {
-                        if selecting && run == nil {
-                            SweepHost(hitMap: hitMap, selection: $selection, reserveEdge: page != nil)
-                        }
-                    }
-                    #endif
+                        #endif
                     if !items.isEmpty {
                         Text("\(items.count) 项").font(.footnote).foregroundStyle(.secondary).padding().padding(.bottom, 80)
                     }
@@ -487,10 +482,32 @@ struct Gallery: View {
                 }
                 .onChange(of: mode) { _, _ in savedFraction = 0 }
                 .onChange(of: filter.rawValue + String(byAddition)) { _, _ in
-                    if let first = groups.first { proxy.scrollTo(first.id, anchor: .top) }
+                    if let first = groups.first {
+                        let target = layout.grouping(mode) == .flat ? first.photos.first?.id : first.id
+                        if let target { proxy.scrollTo(target, anchor: .top) }
+                    }
                 }
             }
         }
+    }
+
+    private func timelineGrid(_ groups: [PhotoGroup], columns: [GridItem], layout: ThumbnailZoom) -> some View {
+        // A single lazy layout keeps row placement and scroll anchoring in
+        // sync when a pinch merges many dated sections into one grid.
+        LazyVGrid(columns: columns, spacing: ThumbnailZoom.gap) {
+            ForEach(groups) { group in
+                Section {
+                    ForEach(group.photos) { photo in
+                        tile(photo, in: group, layout: layout)
+                    }
+                } header: {
+                    if layout.grouping(mode) != .flat || selecting {
+                        groupHeader(group).id(group.id)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func endPinch(_ proxy: ScrollViewProxy, fraction: Double) {
@@ -504,7 +521,9 @@ struct Gallery: View {
             pinchFraction = nil
         }
         if let target, thumbnails.visible(target) == nil {
-            withAnimation(animation) { proxy.scrollTo(target, anchor: .center) }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(target, anchor: .center) }
         }
     }
 
@@ -596,9 +615,9 @@ struct Gallery: View {
         }.padding(.horizontal, 25).frame(minHeight: 48)
     }
 
-    private func tile(_ photo: Photo, in group: PhotoGroup, dense: Bool) -> some View {
+    private func tile(_ photo: Photo, in group: PhotoGroup, layout: ThumbnailZoom) -> some View {
         BadgedTile(photo: photo,
-                   selected: selecting ? selection.contains(photo.id) : nil, dense: dense)
+                   selected: selecting ? selection.contains(photo.id) : nil, dense: layout.columns > 4, compact: layout.compact)
             .modifier(TileInteraction(selecting: selecting, tap: {
                 guard tapGuard.acceptsTap, motion.acceptsTap else { return }
                 focused = false
@@ -627,7 +646,7 @@ struct Gallery: View {
             .accessibilityAddTraits(selection.contains(photo.id) ? [.isButton, .isSelected] : .isButton)
             .overlay(alignment: .bottomTrailing) {
                 if selecting {
-                    let side: CGFloat = dense ? 30 : 40
+                    let side: CGFloat = layout.compact ? 17 : layout.columns > 4 ? 30 : 40
                     Button {
                         guard tapGuard.acceptsTap else { return }
                         withAnimation(animation) { selection.toggleGroup([photo.id]) }

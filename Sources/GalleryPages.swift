@@ -8,18 +8,19 @@ enum GalleryPage: Hashable {
 
 struct GalleryFlow: View {
     @EnvironmentObject private var library: Library
+    @State private var resetID = 0
     @State private var path: [GalleryPage] = []
     private func open(_ page: GalleryPage) { path.append(page) }
 
     var body: some View {
         NavigationStack(path: $path) {
-            Gallery(openPage: open)
+            Gallery(openPage: open, resetID: resetID)
                 .navigationDestination(for: GalleryPage.self) { page in
                     switch page {
-                    case .category, .album, .search: Gallery(page: page, openPage: open)
+                    case .category, .album, .search: Gallery(page: page, openPage: open, resetID: resetID)
                     case .allAlbums: AllAlbums(open: open)
                     case .map: GalleryMap()
-                    case .storage, .recent, .settings: GalleryTools(page: page, open: open)
+                    case .storage, .recent, .settings: GalleryTools(page: page, open: open) { resetID += 1 }
                     }
                 }
         }
@@ -62,6 +63,9 @@ private struct GalleryTools: View {
     @AppStorage("timelineMode") private var mode = TimelineMode.day
     let page: GalleryPage
     let open: (GalleryPage) -> Void
+    let didReset: () -> Void
+    @AppStorage("thumbnailFraction") private var savedFraction = 0.0
+    @State private var confirmingReset = false
     @State private var cacheStatus: String?
     @State private var clearing = false
 
@@ -78,6 +82,19 @@ private struct GalleryTools: View {
                         Link("管理照片权限", destination: url)
                     }
                     #endif
+                }
+                Section {
+                    Button("恢复默认设置") { confirmingReset = true }
+                        .alert("恢复默认设置？", isPresented: $confirmingReset) {
+                            Button("取消", role: .cancel) {}
+                            Button("恢复默认") {
+                                mode = .day
+                                savedFraction = 0
+                                didReset()
+                            }
+                        } message: {
+                            Text("恢复按拍摄时间排序、显示全部照片和每日四列布局。照片和编辑记录不会改变。")
+                        }
                 }
                 Section("关于相册") {
                     LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")

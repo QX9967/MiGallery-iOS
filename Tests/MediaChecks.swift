@@ -86,7 +86,10 @@ struct MediaChecks {
         let ramp = (0...255).flatMap { i -> [UInt8] in [UInt8(i), UInt8(i), UInt8(i), 255] }
         let stats = StyleStatistics(rgba: ramp)!
         precondition(stats.p50 == 0.5 && stats.whitePoint == 1 && stats.response.contrast < 0.6)
-        precondition(StyleStatistics(rgba: [255, 0, 0, 255]) == StyleStatistics(rgba: [85, 85, 85, 255]))
+        let red = StyleStatistics(rgba: [255, 0, 0, 255])!
+        let neutral = StyleStatistics(rgba: [85, 85, 85, 255])!
+        precondition(red.p50 == neutral.p50 && red.response == neutral.response)
+        precondition(red.meanChroma == 1 && neutral.meanChroma == 0)
         let weighted = StyleStatistics(rgba: [0, 0, 0, 85, 192, 192, 192, 255])!
         precondition(weighted.p25 == 1.0 / 256 && weighted.p50 > 0.75)
         for level in [0.14, 0.87] {
@@ -189,19 +192,38 @@ struct MediaChecks {
         let manual = pixel(tuning.render(patch), 20)
         for level in [0.20, 0.80] {
             let scene = CIImage(color: CIColor(red: level, green: level, blue: level)).cropped(to: bounds)
-            let auto = AutomaticCorrection.analyze(scene)!
+            var auto = MediaAdjustments()
+            auto.setAutomatic(AutomaticCorrection.analyze(scene, baseline: auto))
+            precondition(auto.exposure != 0 && auto.brightness != 0)
+            precondition(level < 0.5 ? auto.exposure > 0 : auto.exposure < 0)
             let before = Int(pixel(scene, 20)[0])
-            let after = Int(pixel(auto.apply(to: scene), 20)[0])
+            let after = Int(pixel(auto.render(scene), 20)[0])
             print("Auto gray", before, after)
             fflush(stdout)
             precondition(level < 0.5 ? after >= before + 5 : after <= before - 5)
         }
-        tuning.automatic = AutomaticCorrection.analyze(patch)
+        let baseline = tuning
+        tuning.setAutomatic(AutomaticCorrection.analyze(patch, baseline: baseline))
         precondition(tuning.automatic != nil && pixel(tuning.render(patch), 20) != manual)
         let snapshot = try JSONEncoder().encode(tuning)
         let decoded = try JSONDecoder().decode(MediaAdjustments.self, from: snapshot)
         precondition(tuning == decoded)
+        let full = tuning
+        tuning.autoIntensity = 0.5
+        precondition(abs(tuning.exposure - (full.exposure + baseline.exposure) / 2) < 0.00001)
+        precondition(tuning.brightness == full.brightness / 2)
+        tuning.autoIntensity = 1
+        precondition(tuning == full)
+        var override = tuning
+        override.setManual(\.exposure, value: 0.42)
+        override.autoIntensity = 0.4
+        precondition(override.exposure == 0.42)
+        override.setAutomatic(nil)
+        precondition(override.exposure == 0.42 && override.brightness == 0)
         tuning.autoIntensity = 0
+        precondition(tuning.exposure == baseline.exposure && tuning.brightness == 0)
+        tuning.setAutomatic(nil)
+        precondition(tuning == baseline)
         precondition(pixel(tuning.render(patch), 20) == manual)
         print("PASS — black point, brilliance, definition and reversible Core Image auto enhancement")
         let cropped = edit.render(sample)

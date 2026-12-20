@@ -17,7 +17,7 @@ enum ThumbnailCache {
     static let images: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.totalCostLimit = 32 * 1024 * 1024
-        cache.countLimit = 96
+        cache.countLimit = 600
         return cache
     }()
     static func key(_ photo: Photo) -> NSString {
@@ -29,6 +29,7 @@ enum ThumbnailCache {
 struct Picture: View {
     let photo: Photo
     var large = false
+    var compact = false
     @State private var image: PhotoImage?
     @State private var failed = false
     @State private var token = UUID()
@@ -53,6 +54,10 @@ struct Picture: View {
             .frame(width: g.size.width, height: g.size.height).clipped().contentShape(Rectangle())
         }
         .onAppear(perform: load)
+        .onChange(of: compact) { _, _ in
+            if let request { PHImageManager.default().cancelImageRequest(request) }
+            load()
+        }
         .onChange(of: photo.asset.modificationDate) { _, _ in
             if let request { PHImageManager.default().cancelImageRequest(request) }
             load()
@@ -70,7 +75,8 @@ struct Picture: View {
         let key = UUID()
         token = key
         #if os(iOS)
-        let cacheKey = ThumbnailCache.key(photo)
+        let keyBase = ThumbnailCache.key(photo)
+        let cacheKey = compact ? keyBase.appending("-small") as NSString : keyBase
         if let thumbnail = ThumbnailCache.images.object(forKey: cacheKey) {
             image = thumbnail
             if !large { return }
@@ -88,7 +94,7 @@ struct Picture: View {
             options.targetHDRHeadroom = max(1, screen?.potentialEDRHeadroom ?? 1)
         }
         #endif
-        let side: CGFloat = large ? 2560 : 420
+        let side: CGFloat = large ? 2560 : compact ? 128 : 420
         request = PHImageManager.default().requestImage(for: photo.asset, targetSize: CGSize(width: side, height: side),
             contentMode: large ? .aspectFit : .aspectFill, options: options) { value, info in
             let final = (info?[PHImageResultIsDegradedKey] as? Bool) != true
@@ -125,9 +131,10 @@ struct BadgedTile: View {
     let photo: Photo
     var selected: Bool? = nil
     var dense = false
+    var compact = false
     var body: some View {
         Color.clear.aspectRatio(1, contentMode: .fit)
-            .overlay { Picture(photo: photo) }
+            .overlay { Picture(photo: photo, compact: compact) }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 4) {
                     if photo.video {
@@ -137,7 +144,7 @@ struct BadgedTile: View {
                         Image(systemName: "livephoto")
                     }
                     if photo.favorite && selected == nil && !dense { Image(systemName: "heart.fill") }
-                }.font(.system(size: 13)).foregroundStyle(.white).shadow(radius: 2).padding(6)
+                }.font(.system(size: compact ? 9 : 13)).foregroundStyle(.white).shadow(radius: 2).padding(compact ? 2 : 6)
                     .opacity(dense && selected != nil ? 0 : 1)
             }
             .overlay(alignment: .bottomTrailing) {
@@ -145,8 +152,8 @@ struct BadgedTile: View {
                     ZStack {
                         Circle().fill(selected ? Color.blue : Color.black.opacity(0.19))
                         Circle().strokeBorder(.white, lineWidth: 1.6)
-                        if selected { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.white) }
-                    }.frame(width: 24, height: 24).padding(5)
+                        if selected { Image(systemName: "checkmark").font(.system(size: compact ? 8 : 12, weight: .bold)).foregroundStyle(.white) }
+                    }.frame(width: compact ? 14 : 24, height: compact ? 14 : 24).padding(compact ? 1 : 5)
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             }
@@ -164,11 +171,27 @@ struct ZoomPhoto: View {
     let photo: Photo
     var returning = false
     var tap: () -> Void = {}
+    var hold: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var scale: CGFloat = 1
     @GestureState private var magnification: CGFloat = 1
 
     var body: some View {
+        if let hold {
+            surface.gesture(LongPressGesture(minimumDuration: 0.32, maximumDistance: 10)
+                .onEnded { _ in hold() }.exclusively(before: taps))
+        } else {
+            surface.gesture(taps)
+        }
+    }
+
+    private var taps: some Gesture {
+        TapGesture(count: 2).onEnded {
+            withAnimation(reduced ? nil : .snappy(duration: 0.24)) { scale = scale == 1 ? 2 : 1 }
+        }.exclusively(before: TapGesture().onEnded { tap() })
+    }
+
+    private var surface: some View {
         Picture(photo: photo, large: true)
             .scaleEffect(returning ? 1 : min(4, max(1, scale * magnification)))
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
@@ -176,10 +199,6 @@ struct ZoomPhoto: View {
             .gesture(MagnifyGesture()
                 .updating($magnification) { value, state, _ in state = value.magnification }
                 .onEnded { scale = min(4, max(1, scale * $0.magnification)) })
-            .onTapGesture(count: 2) {
-                withAnimation(reduced ? nil : .snappy(duration: 0.24)) { scale = scale == 1 ? 2 : 1 }
-            }
-            .onTapGesture(perform: tap)
             .onDisappear { scale = 1 }
     }
 }
